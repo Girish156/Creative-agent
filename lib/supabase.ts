@@ -23,19 +23,6 @@ export type ChatTurnRow = {
   updated_at: string;
 };
 
-export type SavedSkillRow = {
-  id: string;
-  title: string;
-  category: string;
-  description: string;
-  badge: string;
-  prompt_prefix: string;
-  starter_prompt: string;
-  gradient: string;
-  icon: string;
-  created_at: string;
-};
-
 function normalizeSupabaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
   const dashMatch = trimmed.match(/^https?:\/\/supabase\.com\/dashboard\/project\/([a-z0-9]+)/i);

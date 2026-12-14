@@ -22,38 +22,43 @@ import {
 import type { Snapshot } from "@/lib/fal";
 import {
   DEFAULT_MODEL,
-  DEFAULT_VIDEO_MODEL,
   IMAGE_MODELS,
   VIDEO_MODELS,
 } from "@/lib/models";
 import {
-  CATEGORIES,
-  SKILLS,
-  TEMPLATES,
+  BUILTIN_IMAGE_TEMPLATES,
+  IMAGE_TEMPLATE_CATEGORIES,
+  QUICK_IMAGE_CATEGORIES,
+  extractMentionHandles,
+  type AgentTemplate,
+  type ProjectAsset,
+  type WorkflowRunRecord,
+  type WorkflowStepRecord,
+  type WorkflowStreamEvent,
+} from "@/lib/templates-types";
+import { RenderTemplateIcon, SparklesIcon, Spinner } from "@/app/components/TemplateIcons";
+import { TemplateLibraryModal } from "@/app/components/TemplateLibraryModal";
+import { TemplateVariablesBar } from "@/app/components/TemplateVariablesBar";
+import { MentionAutocomplete } from "@/app/components/MentionAutocomplete";
+import { ProjectAssetsDrawer } from "@/app/components/ProjectAssetsDrawer";
+import { WorkflowStepTracker } from "@/app/components/WorkflowStepTracker";
+import {
   getRecentsServerSnapshot,
   getRecentsSnapshot,
-  getSavedSkillsServerSnapshot,
-  getSavedSkillsSnapshot,
   getActiveChatIdServerSnapshot,
   getActiveChatIdSnapshot,
   getDbStatusServerSnapshot,
   getDbStatusSnapshot,
   loadFromSupabase,
-  removeCustomSkill,
   removeRecent,
-  saveCustomSkill,
   setStoredActiveChatId,
   subscribeActiveChatId,
   subscribeDbStatus,
   subscribeRecents,
-  subscribeSavedSkills,
   upsertRecent,
   type AttachmentItem,
-  type CatalogIcon,
   type RecentChat,
-  type SkillItem,
   type StoredTurn,
-  type TemplateItem,
 } from "@/lib/catalog";
 
 type Turn = StoredTurn;
@@ -61,22 +66,31 @@ type RemoteConversation = { id: string; conversationId: string; title: string };
 type AgentBody =
   | {
       kind: "message";
+      projectId: string;
+      turnKey: string;
+      message: string;
       prompt: string;
       conversationId?: string;
+      templateId?: string | null;
+      templateVariables?: Record<string, string>;
+      mentionedAssetIds?: string[];
+      reviseStepId?: string;
+      existingRunId?: string;
+      clarificationAnswers?: Record<string, string>;
       imageUrl?: string;
       attachment?: AttachmentItem;
       model?: string;
       videoModel?: string;
     }
-  | { kind: "answer"; responseId: string; inputRequestId: string; answer: AgentAnswer }
-  | { kind: "resume"; responseId: string };
+  | { kind: "answer"; responseId: string; inputRequestId: string; answer: AgentAnswer; projectId?: string; turnKey?: string }
+  | { kind: "resume"; responseId: string; projectId?: string; turnKey?: string };
 
 const isStopped = (s?: Snapshot) => !!s && (s.phase === "finished" || s.phase === "waiting_for_input");
 
 const PROMPT_HINTS = [
-  "Paint a scene with words, attach an image or video to remix, or choose a skill below…",
-  "Turn a brief into a studio product shot, cinematic video clip, ad poster, or logo…",
-  "Paste a reference URL or upload media to direct lighting, motion, and new styles…",
+  "Paint a scene with words, attach an image to remix, or choose an image template below…",
+  "Turn a brief into a studio portrait, product hero shot, brand logo, poster, or anime art…",
+  "Paste a reference URL or type @ to reuse saved characters and products across images…",
 ] as const;
 
 const openuiAtelierTheme = createTheme({
@@ -104,11 +118,6 @@ export default function Home() {
     getRecentsSnapshot,
     getRecentsServerSnapshot,
   );
-  const savedSkills = useSyncExternalStore(
-    subscribeSavedSkills,
-    getSavedSkillsSnapshot,
-    getSavedSkillsServerSnapshot,
-  );
   const dbStatus = useSyncExternalStore(
     subscribeDbStatus,
     getDbStatusSnapshot,
@@ -119,8 +128,45 @@ export default function Home() {
     () => (activeChatId ? recents.find((c) => c.id === activeChatId) : undefined),
     [activeChatId, recents],
   );
-  const turns = activeChat?.turns ?? EMPTY_TURNS;
+  const baseTurns = activeChat?.turns ?? EMPTY_TURNS;
   const conversationId = activeChat?.conversationId;
+
+  const [templatesCatalog, setTemplatesCatalog] = useState<AgentTemplate[]>(BUILTIN_IMAGE_TEMPLATES);
+  const [assetsByProject, setAssetsByProject] = useState<Record<string, ProjectAsset[]>>({});
+  const [runsByProject, setRunsByProject] = useState<Record<string, Record<string, WorkflowRunRecord>>>({});
+
+  const projectAssets = useMemo(
+    () => (activeChatId ? assetsByProject[activeChatId] ?? [] : []),
+    [activeChatId, assetsByProject],
+  );
+  const runsByTurnKey = useMemo(
+    () => (activeChatId ? runsByProject[activeChatId] ?? {} : {}),
+    [activeChatId, runsByProject],
+  );
+
+  const setAssetsForProject = (projectId: string, updater: ProjectAsset[] | ((prev: ProjectAsset[]) => ProjectAsset[])) => {
+    setAssetsByProject((prev) => {
+      const current = prev[projectId] ?? [];
+      const next = typeof updater === "function" ? updater(current) : updater;
+      return { ...prev, [projectId]: next };
+    });
+  };
+
+  const setRunForProject = (projectId: string, turnKey: string, run: WorkflowRunRecord) => {
+    setRunsByProject((prev) => ({
+      ...prev,
+      [projectId]: { ...(prev[projectId] ?? {}), [turnKey]: run },
+    }));
+  };
+
+  const turns = useMemo(
+    () =>
+      baseTurns.map((t) => {
+        const hydratedRun = t.workflowRun ?? runsByTurnKey[t.key];
+        return hydratedRun ? { ...t, workflowRun: hydratedRun } : t;
+      }),
+    [baseTurns, runsByTurnKey],
+  );
 
   const [remoteConversations, setRemoteConversations] = useState<RemoteConversation[]>([]);
   const [loadingRemoteId, setLoadingRemoteId] = useState<string | null>(null);
@@ -138,30 +184,39 @@ export default function Home() {
   const [busyChats, setBusyChats] = useState<Record<string, boolean>>({});
   const busy = activeChatId ? Boolean(busyChats[activeChatId]) : false;
   const [confirmNewChatOpen, setConfirmNewChatOpen] = useState(false);
-  const [model, setModel] = useState<string>(DEFAULT_MODEL);
-  const [videoModel, setVideoModel] = useState<string>(DEFAULT_VIDEO_MODEL);
+  const [model, setModel] = useState<string | undefined>(DEFAULT_MODEL);
+  const [videoModel, setVideoModel] = useState<string | undefined>(undefined);
 
-  const [libraryTab, setLibraryTab] = useState<"skills" | "templates">("skills");
   const [selectedCategory, setSelectedCategory] = useState<string>("All");
-  const [activeSkill, setActiveSkill] = useState<SkillItem | null>(null);
-  const [skillMenuOpen, setSkillMenuOpen] = useState(false);
+  const [activeTemplate, setActiveTemplate] = useState<AgentTemplate | null>(null);
+  const [templateVariables, setTemplateVariables] = useState<Record<string, string>>({});
+  const [libraryModalOpen, setLibraryModalOpen] = useState(false);
 
-  const [saveSkillOpen, setSaveSkillOpen] = useState(false);
-  const [skillTitleDraft, setSkillTitleDraft] = useState("");
-  const [skillCategoryDraft, setSkillCategoryDraft] = useState<string>("Creative Tools");
-  const [skillPromptDraft, setSkillPromptDraft] = useState("");
+  const [assetsDrawerOpen, setAssetsDrawerOpen] = useState(false);
+  const [addAssetModalOpen, setAddAssetModalOpen] = useState(false);
+  const [mentionedAssetIds, setMentionedAssetIds] = useState<string[]>([]);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionQuery, setMentionQuery] = useState("");
+  const [mentionStartPos, setMentionStartPos] = useState<number>(0);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const catalogRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
-  const skillMenuRef = useRef<HTMLDivElement>(null);
   const resumedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     void loadFromSupabase();
     let active = true;
+    fetch("/api/templates")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        if (Array.isArray(data.templates) && data.templates.length > 0) setTemplatesCatalog(data.templates);
+      })
+      .catch(() => {});
     fetch("/api/conversations")
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -176,20 +231,30 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (!skillMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (!skillMenuRef.current?.contains(e.target as Node)) setSkillMenuOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSkillMenuOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    if (!activeChatId) return;
+    let active = true;
+    Promise.all([
+      fetch(`/api/assets?projectId=${encodeURIComponent(activeChatId)}`).then((r) => (r.ok ? r.json() : null)),
+      fetch(`/api/workflows?projectId=${encodeURIComponent(activeChatId)}`).then((r) => (r.ok ? r.json() : null)),
+    ])
+      .then(([assetsData, wfData]) => {
+        if (!active) return;
+        if (Array.isArray(assetsData?.assets)) {
+          setAssetsByProject((prev) => ({ ...prev, [activeChatId]: assetsData.assets }));
+        }
+        if (Array.isArray(wfData?.runs)) {
+          const byKey: Record<string, WorkflowRunRecord> = {};
+          for (const r of wfData.runs as WorkflowRunRecord[]) {
+            if (r.turnKey) byKey[r.turnKey] = r;
+          }
+          setRunsByProject((prev) => ({ ...prev, [activeChatId]: byKey }));
+        }
+      })
+      .catch(() => {});
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      active = false;
     };
-  }, [skillMenuOpen]);
+  }, [activeChatId]);
 
   useEffect(() => {
     if (turns.length > 0) {
@@ -197,16 +262,28 @@ export default function Home() {
     }
   }, [turns]);
 
+  async function refreshAssets(projectId: string) {
+    try {
+      const res = await fetch(`/api/assets?projectId=${encodeURIComponent(projectId)}`);
+      const data = await res.json();
+      if (res.ok && Array.isArray(data?.assets)) {
+        setAssetsForProject(projectId, data.assets);
+      }
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }
+
   async function drive(
     chatId: string,
-    baseTurns: Turn[],
+    baseTurnsList: Turn[],
     baseConvId: string | undefined,
     key: string,
     body: AgentBody,
   ) {
     setBusyChats((m) => ({ ...m, [chatId]: true }));
     let last: Snapshot | undefined;
-    let currentTurns = baseTurns;
+    let currentTurns = baseTurnsList;
     let currentConvId = baseConvId;
 
     const commitTurn = (patch: Partial<Turn>, nextConvId?: string) => {
@@ -228,7 +305,11 @@ export default function Home() {
         const res = await fetch("/api/agent", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(attempt === 0 ? body : { kind: "resume", responseId: last!.id }),
+          body: JSON.stringify(
+            attempt === 0
+              ? body
+              : { kind: "resume", responseId: last!.id, projectId: chatId, turnKey: key },
+          ),
         });
         if (!res.ok || !res.body) {
           const msg = await res.json().catch(() => null);
@@ -244,12 +325,48 @@ export default function Home() {
           buf = lines.pop()!;
           for (const line of lines) {
             if (!line.trim()) continue;
-            const msg = JSON.parse(line) as { snapshot?: Snapshot; error?: string };
-            if (msg.error) throw new Error(msg.error);
-            if (msg.snapshot) {
-              last = msg.snapshot;
-              resumedIdsRef.current.add(msg.snapshot.id);
-              commitTurn({ snap: msg.snapshot, error: undefined }, msg.snapshot.conversationId);
+            const event = JSON.parse(line) as WorkflowStreamEvent & { snapshot?: Snapshot; error?: string };
+            if ("error" in event && event.error) throw new Error(event.error);
+
+            if (event.type === "workflow_run") {
+              setRunForProject(chatId, key, event.run);
+              commitTurn({ workflowRun: event.run, error: undefined });
+            } else if (event.type === "step_started" || event.type === "step_completed") {
+              const targetTurn = currentTurns.find((t) => t.key === key);
+              const existingRun = targetTurn?.workflowRun;
+              if (existingRun) {
+                const updatedSteps = existingRun.steps.map((s) =>
+                  s.id === event.step.id ? event.step : s,
+                );
+                const updatedRun: WorkflowRunRecord = {
+                  ...existingRun,
+                  steps: updatedSteps,
+                  currentStepIndex: event.step.stepIndex,
+                };
+                setRunForProject(chatId, key, updatedRun);
+                commitTurn({ workflowRun: updatedRun });
+              }
+              if (event.type === "step_completed" && event.newAssets?.length) {
+                setAssetsForProject(chatId, (prev) => {
+                  const byId = new Map(prev.map((a) => [a.id, a]));
+                  for (const a of event.newAssets!) byId.set(a.id, a);
+                  return Array.from(byId.values());
+                });
+              }
+            } else if (event.type === "clarification_needed") {
+              commitTurn({ clarification: event.clarification });
+            } else if (event.type === "final_output") {
+              setRunForProject(chatId, key, event.run);
+              if (Array.isArray(event.assets)) setAssetsForProject(chatId, event.assets);
+              commitTurn({
+                workflowRun: event.run,
+                clarification: undefined,
+                ...(event.snapshot ? { snap: event.snapshot } : {}),
+              });
+            } else if ("snapshot" in event && event.snapshot) {
+              last = event.snapshot;
+              resumedIdsRef.current.add(event.snapshot.id);
+              commitTurn({ snap: event.snapshot, error: undefined }, event.snapshot.conversationId);
             }
           }
         }
@@ -258,6 +375,7 @@ export default function Home() {
       if (last && !isStopped(last)) {
         throw new Error("Lost connection to the agent. Please retry.");
       }
+      void refreshAssets(chatId);
     } catch (err) {
       commitTurn({ error: err instanceof Error ? err.message : "Something went wrong." });
     } finally {
@@ -282,6 +400,8 @@ export default function Home() {
       void drive(activeChatId, turns, conversationId, lastTurn.key, {
         kind: "resume",
         responseId,
+        projectId: activeChatId,
+        turnKey: lastTurn.key,
       });
     }, 0);
     return () => clearTimeout(timer);
@@ -289,30 +409,51 @@ export default function Home() {
 
   function send(
     text = prompt ?? "",
-    baseTurns = turns,
-    overrideSkill?: SkillItem | null,
+    baseTurnsList = turns,
     overrideAttachment = attachment,
+    extraOptions?: {
+      reviseStepId?: string;
+      existingRunId?: string;
+      clarificationAnswers?: Record<string, string>;
+      targetTurnKey?: string;
+    },
   ) {
     const p = (text ?? "").trim();
-    if (!p || busy || uploading) return;
-    const key = crypto.randomUUID();
+    if ((!p && !activeTemplate && !extraOptions?.reviseStepId) || busy || uploading) return;
+
+    const key = extraOptions?.targetTurnKey ?? crypto.randomUUID();
     const chatId = activeChatId ?? crypto.randomUUID();
     if (!activeChatId) setStoredActiveChatId(chatId);
-    const skillToUse = overrideSkill === undefined ? activeSkill : overrideSkill;
-    const finalPrompt =
-      skillToUse && !p.startsWith(skillToUse.promptPrefix)
-        ? `${skillToUse.promptPrefix}: ${p}`
-        : p;
+
+    const templateToUse = extraOptions?.reviseStepId ? null : activeTemplate;
     const activeAttachment = overrideAttachment;
-    const nextTurns: Turn[] = [
-      ...baseTurns,
-      {
-        key,
-        prompt: p,
-        imageUrl: activeAttachment?.kind === "image" ? activeAttachment.url : undefined,
-        attachment: activeAttachment,
-      },
-    ];
+
+    // Resolve mentioned asset IDs from explicit selection + @handles typed in message
+    const typedHandles = extractMentionHandles(p).map((h) => h.toLowerCase());
+    const combinedAssetIds = Array.from(
+      new Set([
+        ...mentionedAssetIds,
+        ...projectAssets
+          .filter((a) => typedHandles.includes(a.handle.toLowerCase()))
+          .map((a) => a.id),
+      ]),
+    );
+
+    const isExistingTurnUpdate = Boolean(extraOptions?.targetTurnKey);
+    const nextTurns: Turn[] = isExistingTurnUpdate
+      ? baseTurnsList.map((t) =>
+          t.key === key ? { ...t, error: undefined, clarification: undefined } : t,
+        )
+      : [
+          ...baseTurnsList,
+          {
+            key,
+            prompt: p || templateToUse?.title || "Image Creation",
+            imageUrl: activeAttachment?.kind === "image" ? activeAttachment.url : undefined,
+            attachment: activeAttachment,
+          },
+        ];
+
     upsertRecent({
       id: chatId,
       conversationId,
@@ -322,15 +463,31 @@ export default function Home() {
       turns: nextTurns,
       updatedAt: Date.now(),
     });
-    setPrompt("");
-    setAttachment(undefined);
+
+    if (!isExistingTurnUpdate) {
+      setPrompt("");
+      setAttachment(undefined);
+      setActiveTemplate(null);
+      setTemplateVariables({});
+      setMentionedAssetIds([]);
+      setMentionOpen(false);
+    }
     setUrlInputOpen(false);
     setUrlDraft("");
-    setSkillMenuOpen(false);
+
     void drive(chatId, nextTurns, conversationId, key, {
       kind: "message",
-      prompt: finalPrompt,
+      projectId: chatId,
+      turnKey: key,
+      message: p,
+      prompt: p,
       conversationId,
+      templateId: templateToUse?.id ?? null,
+      templateVariables: templateToUse ? templateVariables : undefined,
+      mentionedAssetIds: combinedAssetIds,
+      reviseStepId: extraOptions?.reviseStepId,
+      existingRunId: extraOptions?.existingRunId,
+      clarificationAnswers: extraOptions?.clarificationAnswers,
       imageUrl: activeAttachment?.kind === "image" ? activeAttachment.url : undefined,
       attachment: activeAttachment,
       model,
@@ -338,21 +495,46 @@ export default function Home() {
     });
   }
 
+  function handleReviseStep(turn: Turn, step: WorkflowStepRecord, instruction: string) {
+    if (busy || !activeChatId) return;
+    send(instruction || `Revise ${step.title}`, turns, undefined, {
+      reviseStepId: step.id,
+      targetTurnKey: turn.key,
+    });
+  }
+
+  function handleSubmitClarification(turn: Turn, answers: Record<string, string>) {
+    if (busy || !activeChatId) return;
+    send(turn.prompt, turns, turn.attachment, {
+      existingRunId: turn.workflowRun?.id,
+      clarificationAnswers: answers,
+      targetTurnKey: turn.key,
+    });
+  }
+
   async function onFile(file?: File) {
     if (!file) return;
     setUploading(true);
     try {
+      const chatId = activeChatId ?? crypto.randomUUID();
+      if (!activeChatId) setStoredActiveChatId(chatId);
       const fd = new FormData();
       fd.append("file", file);
+      fd.append("projectId", chatId);
       const res = await fetch("/api/upload", { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
       setAttachment({
         url: data.url,
+        falUrl: data.falUrl,
+        mediaId: data.mediaId,
         kind: data.kind === "video" ? "video" : "image",
         name: file.name,
         mime: data.mime || file.type,
       });
+      if (data.asset) {
+        setAssetsForProject(chatId, (prev) => [data.asset, ...prev]);
+      }
       setUrlInputOpen(false);
     } catch (err) {
       alert(err instanceof Error ? err.message : "Upload failed.");
@@ -386,8 +568,10 @@ export default function Home() {
     setAttachment(undefined);
     setUrlInputOpen(false);
     setUrlDraft("");
-    setActiveSkill(null);
-    setSkillMenuOpen(false);
+    setActiveTemplate(null);
+    setTemplateVariables({});
+    setMentionedAssetIds([]);
+    setMentionOpen(false);
     setMobileSidebarOpen(false);
     setSelectedCategory("All");
     if (fileRef.current) fileRef.current.value = "";
@@ -406,21 +590,23 @@ export default function Home() {
   function openRecent(chat: RecentChat) {
     setConfirmNewChatOpen(false);
     setStoredActiveChatId(chat.id);
-    if (chat.imageModel && IMAGE_MODELS.some((m) => m.id === chat.imageModel)) {
-      setModel(chat.imageModel);
-    }
-    if (chat.videoModel && VIDEO_MODELS.some((m) => m.id === chat.videoModel)) {
+    if (chat.videoModel && VIDEO_MODELS.some((m) => m.id === chat.videoModel) && !chat.imageModel) {
       setVideoModel(chat.videoModel);
+      setModel(undefined);
+    } else if (chat.imageModel && IMAGE_MODELS.some((m) => m.id === chat.imageModel)) {
+      setModel(chat.imageModel);
+      setVideoModel(undefined);
     }
     setPrompt("");
     setAttachment(undefined);
-    setSkillMenuOpen(false);
+    setActiveTemplate(null);
+    setTemplateVariables({});
+    setMentionOpen(false);
     setMobileSidebarOpen(false);
   }
 
   async function openRemoteConversation(remote: RemoteConversation) {
     setLoadingRemoteId(remote.id);
-    setSkillMenuOpen(false);
     setMobileSidebarOpen(false);
     try {
       const res = await fetch(`/api/conversations/${encodeURIComponent(remote.conversationId)}`);
@@ -451,49 +637,72 @@ export default function Home() {
     }
   }
 
-  function applySkill(skill: SkillItem) {
-    setActiveSkill(skill);
-    setSkillMenuOpen(false);
-    const currentPrompt = (prompt ?? "").trim();
-    const nextStarter = skill.starterPrompt ?? skill.promptPrefix ?? "";
-    if (!currentPrompt || allSkills.some((s) => s.starterPrompt === currentPrompt)) {
-      setPrompt(nextStarter);
+  function selectTemplate(tpl: AgentTemplate) {
+    setActiveTemplate(tpl);
+    const defaults: Record<string, string> = {};
+    for (const v of tpl.variables) {
+      if (v.defaultValue) defaults[v.key] = v.defaultValue;
+    }
+    setTemplateVariables(defaults);
+    if (tpl.presetConfig?.modelPreference && IMAGE_MODELS.some((m) => m.id === tpl.presetConfig.modelPreference)) {
+      setModel(tpl.presetConfig.modelPreference);
+      setVideoModel(undefined);
     }
     promptRef.current?.focus();
   }
 
-  function runSkill(skill: SkillItem) {
-    setActiveSkill(skill);
-    setSkillMenuOpen(false);
-    send(skill.starterPrompt ?? skill.promptPrefix ?? "", turns, skill);
+  function handlePromptChange(nextVal: string, cursorPos: number | null) {
+    setPrompt(nextVal);
+    const pos = cursorPos ?? nextVal.length;
+    const beforeCursor = nextVal.slice(0, pos);
+    const atMatch = beforeCursor.match(/(?:^|\s)@([A-Za-z0-9_-]*)$/);
+    if (atMatch) {
+      setMentionOpen(true);
+      setMentionQuery(atMatch[1] ?? "");
+      setMentionStartPos(pos - (atMatch[1]?.length ?? 0) - 1);
+      setMentionActiveIdx(0);
+    } else {
+      setMentionOpen(false);
+    }
   }
 
-  function openSaveSkillModal() {
-    setSkillTitleDraft("");
-    setSkillCategoryDraft(selectedCategory === "All" ? "Creative Tools" : selectedCategory);
-    setSkillPromptDraft((prompt ?? "").trim() || activeSkill?.starterPrompt || "");
-    setSaveSkillOpen(true);
+  function insertAssetMention(asset: ProjectAsset) {
+    const current = prompt ?? "";
+    if (mentionOpen) {
+      const before = current.slice(0, mentionStartPos);
+      const after = current.slice(mentionStartPos + 1 + mentionQuery.length);
+      const nextText = `${before}@${asset.handle} ${after.replace(/^\s+/, "")}`;
+      setPrompt(nextText);
+    } else {
+      const sep = current && !current.endsWith(" ") ? " " : "";
+      setPrompt(`${current}${sep}@${asset.handle} `);
+    }
+    setMentionedAssetIds((prev) => (prev.includes(asset.id) ? prev : [...prev, asset.id]));
+    setMentionOpen(false);
+    requestAnimationFrame(() => promptRef.current?.focus());
   }
 
-  function submitSaveSkill(e: React.FormEvent) {
-    e.preventDefault();
-    if (!(skillPromptDraft ?? "").trim()) return;
-    const saved = saveCustomSkill({
-      title: skillTitleDraft,
-      category: skillCategoryDraft,
-      prompt: skillPromptDraft,
-    });
-    setActiveSkill(saved);
-    setLibraryTab("skills");
-    setSaveSkillOpen(false);
+  function insertHandleByName(handle: string) {
+    const asset = projectAssets.find((a) => a.handle === handle);
+    if (asset) {
+      insertAssetMention(asset);
+    } else {
+      const sep = prompt && !prompt.endsWith(" ") ? " " : "";
+      setPrompt(`${prompt}${sep}@${handle} `);
+      requestAnimationFrame(() => promptRef.current?.focus());
+    }
   }
 
-  function applyTemplate(tpl: TemplateItem) {
-    setPrompt(tpl.prompt ?? "");
-    promptRef.current?.focus();
-  }
-
-  const allSkills = useMemo(() => [...savedSkills, ...SKILLS], [savedSkills]);
+  const filteredMentionAssets = useMemo(() => {
+    const q = mentionQuery.trim().toLowerCase();
+    return projectAssets.filter(
+      (a) =>
+        !q ||
+        a.handle.toLowerCase().includes(q) ||
+        a.assetType.toLowerCase().includes(q) ||
+        String(a.metadata?.description || "").toLowerCase().includes(q),
+    );
+  }, [projectAssets, mentionQuery]);
 
   const mergedHistory = useMemo(() => {
     const localConvIds = new Set(recents.map((r) => r.conversationId).filter(Boolean));
@@ -510,17 +719,19 @@ export default function Home() {
     return combined.filter((entry) => (entry.item.title ?? "").toLowerCase().includes(q));
   }, [recents, remoteConversations, searchQuery]);
 
-  const filteredSkills = useMemo(
-    () => (selectedCategory === "All" ? allSkills : allSkills.filter((s) => s.category === selectedCategory)),
-    [allSkills, selectedCategory],
-  );
-
   const filteredTemplates = useMemo(
-    () => (selectedCategory === "All" ? TEMPLATES : TEMPLATES.filter((t) => t.category === selectedCategory)),
-    [selectedCategory],
+    () =>
+      selectedCategory === "All"
+        ? templatesCatalog
+        : templatesCatalog.filter((t) => t.category === selectedCategory),
+    [templatesCatalog, selectedCategory],
   );
 
-  const quickCategories = CATEGORIES.filter((c) => c !== "All");
+  const activeMentionedAssets = useMemo(() => {
+    const typed = extractMentionHandles(prompt ?? "").map((h) => h.toLowerCase());
+    const idSet = new Set(mentionedAssetIds);
+    return projectAssets.filter((a) => idSet.has(a.id) || typed.includes(a.handle.toLowerCase()));
+  }, [prompt, mentionedAssetIds, projectAssets]);
 
   const chatBoxForm = (isLanding: boolean) => (
     <form
@@ -530,6 +741,40 @@ export default function Home() {
         send();
       }}
     >
+      {activeMentionedAssets.length > 0 && (
+        <div className="mb-2 flex flex-wrap items-center gap-1.5">
+          <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+            Continuity Assets:
+          </span>
+          {activeMentionedAssets.map((asset) => (
+            <span
+              key={asset.id}
+              className="inline-flex items-center gap-1 rounded-full border border-teal-400/35 bg-teal-400/12 px-2.5 py-0.5 text-[11px] font-medium text-teal-200"
+            >
+              <span>@{asset.handle}</span>
+              <span className="text-[9px] opacity-75">({asset.assetType})</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {activeTemplate && (
+        <TemplateVariablesBar
+          template={activeTemplate}
+          values={templateVariables}
+          onChange={setTemplateVariables}
+          onApplyToPrompt={(hydrated) => {
+            setPrompt(hydrated);
+            requestAnimationFrame(() => promptRef.current?.focus());
+          }}
+          onLaunchNow={(hydrated) => send(hydrated)}
+          onClear={() => {
+            setActiveTemplate(null);
+            setTemplateVariables({});
+          }}
+        />
+      )}
+
       {(attachment || uploading) && (
         <div className="mb-2.5 flex items-center gap-2.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-slate-300 backdrop-blur-md">
           {uploading ? (
@@ -640,12 +885,49 @@ export default function Home() {
           />
 
           <div className="relative">
+            <MentionAutocomplete
+              open={mentionOpen}
+              query={mentionQuery}
+              assets={projectAssets}
+              activeIndex={mentionActiveIdx}
+              direction={isLanding ? "down" : "up"}
+              onSelect={insertAssetMention}
+              onAddNewAsset={() => {
+                setMentionOpen(false);
+                if (!activeChatId) setStoredActiveChatId(crypto.randomUUID());
+                setAddAssetModalOpen(true);
+              }}
+            />
             {isLanding && !(prompt ?? "") && <AnimatedPlaceholder sentences={PROMPT_HINTS} />}
             <textarea
               ref={promptRef}
               value={prompt ?? ""}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => handlePromptChange(e.target.value, e.target.selectionStart)}
               onKeyDown={(e) => {
+                if (mentionOpen && filteredMentionAssets.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionActiveIdx((idx) => (idx + 1) % filteredMentionAssets.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionActiveIdx((idx) =>
+                      (idx - 1 + filteredMentionAssets.length) % filteredMentionAssets.length,
+                    );
+                    return;
+                  }
+                  if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+                    e.preventDefault();
+                    insertAssetMention(filteredMentionAssets[mentionActiveIdx] ?? filteredMentionAssets[0]);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setMentionOpen(false);
+                    return;
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   send();
@@ -656,14 +938,14 @@ export default function Home() {
               placeholder={
                 isLanding
                   ? undefined
-                  : "Ask for refinements, lighting tweaks, or a fresh variation…"
+                  : "Type @ to mention saved assets, or ask for refinements…"
               }
               className="studio-scroll relative z-10 max-h-44 w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-100 placeholder:text-slate-500 outline-none sm:text-[15px]"
             />
           </div>
 
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
-            <div ref={skillMenuRef} className="relative flex flex-wrap items-center gap-1.5">
+            <div className="relative flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 title="Upload image or video"
@@ -691,104 +973,29 @@ export default function Home() {
 
               <button
                 type="button"
-                onClick={() => setSkillMenuOpen((v) => !v)}
+                onClick={() => setLibraryModalOpen(true)}
                 className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition ${
-                  activeSkill || skillMenuOpen
-                    ? "border-teal-400/50 bg-teal-400/15 text-teal-200 shadow-[0_0_20px_-6px_rgba(45,212,191,0.5)]"
-                    : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-indigo-400/40 hover:bg-indigo-400/10 hover:text-white"
+                  activeTemplate
+                    ? "border-indigo-400/50 bg-indigo-400/15 text-indigo-200 shadow-[0_0_20px_-6px_rgba(129,140,248,0.5)]"
+                    : "border-white/10 bg-white/[0.04] text-indigo-200 hover:border-indigo-400/45 hover:bg-indigo-400/12"
                 }`}
               >
-                <SkillBookIcon className="h-3.5 w-3.5" />
-                <span>{activeSkill ? activeSkill.title : "Skills"}</span>
-                <span className="text-[10px] opacity-70">▾</span>
+                <TemplateGridIcon className="h-3.5 w-3.5" />
+                <span>{activeTemplate ? activeTemplate.title : "Image Templates"}</span>
               </button>
 
-              {activeSkill && (
+              {activeTemplate && (
                 <button
                   type="button"
-                  onClick={() => setActiveSkill(null)}
-                  title="Clear selected skill"
+                  onClick={() => {
+                    setActiveTemplate(null);
+                    setTemplateVariables({});
+                  }}
+                  title="Clear selected template"
                   className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-xs text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-400/10 hover:text-rose-200"
                 >
                   ✕
                 </button>
-              )}
-
-              {(prompt ?? "").trim() && (
-                <button
-                  type="button"
-                  onClick={openSaveSkillModal}
-                  title="Save current prompt as a reusable 1-click skill"
-                  className="flex h-8 items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2.5 text-[11px] font-medium text-teal-200 transition hover:border-teal-400/40 hover:bg-teal-400/10"
-                >
-                  <span>★</span>
-                  <span className="hidden sm:inline">Save Skill</span>
-                </button>
-              )}
-
-              {skillMenuOpen && (
-                <div
-                  className={`${
-                    isLanding ? "animate-pop-down top-11" : "animate-pop-in bottom-11"
-                  } studio-scroll absolute left-0 z-40 w-80 rounded-2xl border border-white/12 bg-[#0c0f1a]/95 p-2 shadow-2xl backdrop-blur-2xl`}
-                >
-                  <div className="flex items-center justify-between px-2.5 py-1">
-                    <span className="text-[10px] font-semibold uppercase tracking-widest text-teal-300/80">
-                      Skills &amp; Saved Recipes
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSkillMenuOpen(false);
-                        openSaveSkillModal();
-                      }}
-                      className="text-[11px] font-medium text-teal-300 hover:text-teal-200"
-                    >
-                      + New
-                    </button>
-                  </div>
-                  <div className="studio-scroll max-h-64 space-y-0.5 overflow-y-auto">
-                    {allSkills.map((s) => (
-                      <div
-                        key={s.id}
-                        className={`flex items-center gap-1 rounded-xl px-2 py-1.5 text-xs transition ${
-                          activeSkill?.id === s.id
-                            ? "bg-teal-400/15 text-teal-100 ring-1 ring-teal-400/30"
-                            : "text-slate-300 hover:bg-white/[0.06]"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => applySkill(s)}
-                          className="flex min-w-0 flex-1 items-start gap-2 text-left"
-                        >
-                          <span className="mt-0.5 rounded-lg bg-white/[0.06] p-1.5 text-teal-300">
-                            <RenderCatalogIcon icon={s.icon} className="h-3.5 w-3.5" />
-                          </span>
-                          <span className="min-w-0">
-                            <span className="flex items-center gap-1.5 font-medium text-slate-100">
-                              <span className="truncate">{s.title}</span>
-                              {s.isCustom && (
-                                <span className="rounded bg-teal-400/20 px-1 py-0.5 text-[9px] text-teal-200">
-                                  Saved
-                                </span>
-                              )}
-                            </span>
-                            <span className="block truncate text-[11px] text-slate-400">{s.category}</span>
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => runSkill(s)}
-                          title="Run in one click"
-                          className="shrink-0 rounded-lg bg-teal-400/15 px-2 py-1 text-[10px] font-semibold text-teal-200 hover:bg-teal-300 hover:text-slate-950"
-                        >
-                          Run ↗
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
               )}
             </div>
 
@@ -797,16 +1004,22 @@ export default function Home() {
                 <ModelSelector
                   imageModel={model}
                   videoModel={videoModel}
-                  onImageChange={setModel}
-                  onVideoChange={setVideoModel}
+                  onImageChange={(id) => {
+                    setModel(id);
+                    setVideoModel(undefined);
+                  }}
+                  onVideoChange={(id) => {
+                    setVideoModel(id);
+                    setModel(undefined);
+                  }}
                   direction={isLanding ? "down" : "up"}
                   compact
                 />
               </div>
               <button
                 type="submit"
-                disabled={busy || uploading || !(prompt ?? "").trim()}
-                title={(prompt ?? "").trim() ? "Send" : "Type a prompt first"}
+                disabled={busy || uploading || (!(prompt ?? "").trim() && !activeTemplate)}
+                title={(prompt ?? "").trim() || activeTemplate ? "Send" : "Type a prompt first"}
                 className="sheen-btn flex h-8 items-center gap-1.5 rounded-full bg-gradient-to-r from-teal-300 via-sky-300 to-indigo-300 px-4 text-xs font-semibold text-slate-950 shadow-[0_6px_24px_-6px_rgba(56,189,248,0.65)] transition enabled:hover:scale-[1.03] enabled:hover:brightness-105 enabled:active:translate-y-0.5 enabled:active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-30"
               >
                 <SparklesIcon className="h-3.5 w-3.5" />
@@ -864,83 +1077,6 @@ export default function Home() {
               </button>
             </div>
           </div>
-        </div>
-      )}
-
-      {/* Save Skill Modal */}
-      {saveSkillOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
-          <form
-            onSubmit={submitSaveSkill}
-            className="animate-pop-in w-full max-w-md rounded-2xl border border-white/14 bg-[#0b0e18]/95 p-5 shadow-2xl backdrop-blur-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">Save Reusable Skill</h3>
-              <button
-                type="button"
-                onClick={() => setSaveSkillOpen(false)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-              >
-                ✕
-              </button>
-            </div>
-            <p className="mt-1 text-xs text-slate-400">
-              Save this prompt recipe to run it in one click anytime.
-            </p>
-            <div className="mt-4 space-y-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Skill Name</label>
-                <input
-                  type="text"
-                  required
-                  value={skillTitleDraft}
-                  onChange={(e) => setSkillTitleDraft(e.target.value)}
-                  placeholder="e.g. Studio Sneaker Shot"
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-teal-400/60"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Category</label>
-                <select
-                  value={skillCategoryDraft}
-                  onChange={(e) => setSkillCategoryDraft(e.target.value)}
-                  className="w-full rounded-xl border border-white/12 bg-slate-950 px-3 py-2 text-xs text-white outline-none focus:border-teal-400/60"
-                >
-                  {quickCategories.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Recipe Prompt</label>
-                <textarea
-                  required
-                  rows={3}
-                  value={skillPromptDraft}
-                  onChange={(e) => setSkillPromptDraft(e.target.value)}
-                  placeholder="Describe the prompt recipe to run when clicked…"
-                  className="w-full resize-none rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-teal-400/60"
-                />
-              </div>
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSaveSkillOpen(false)}
-                className="rounded-xl border border-white/12 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/10"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-xl bg-gradient-to-r from-teal-300 to-sky-300 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:brightness-105"
-              >
-                Save Skill
-              </button>
-            </div>
-          </form>
         </div>
       )}
 
@@ -1215,12 +1351,18 @@ export default function Home() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             <ModelSelector
               imageModel={model}
               videoModel={videoModel}
-              onImageChange={setModel}
-              onVideoChange={setVideoModel}
+              onImageChange={(id) => {
+                setModel(id);
+                setVideoModel(undefined);
+              }}
+              onVideoChange={(id) => {
+                setVideoModel(id);
+                setModel(undefined);
+              }}
             />
             <button
               type="button"
@@ -1256,9 +1398,9 @@ export default function Home() {
 
               {chatBoxForm(true)}
 
-              {/* Quick Category Pills below Chat Box */}
+              {/* Quick Image Category Pills below Chat Box */}
               <div className="mx-auto mt-5 flex max-w-3xl flex-wrap items-center justify-center gap-2">
-                {quickCategories.map((cat) => {
+                {QUICK_IMAGE_CATEGORIES.map((cat) => {
                   const active = selectedCategory === cat;
                   return (
                     <button
@@ -1278,57 +1420,31 @@ export default function Home() {
                     </button>
                   );
                 })}
+                <button
+                  type="button"
+                  onClick={() => setLibraryModalOpen(true)}
+                  className="rounded-full border border-indigo-400/35 bg-indigo-400/12 px-3.5 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-400/20 hover:text-white"
+                >
+                  All Image Templates ↗
+                </button>
               </div>
 
-              {/* Skills & Templates Atelier Showcase below Chat Box */}
+              {/* Image Templates Showcase below Chat Box */}
               <section ref={catalogRef} className="mt-12">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex items-center gap-2.5">
-                    <div className="inline-flex w-fit rounded-2xl border border-white/10 bg-white/[0.03] p-1 backdrop-blur-xl">
-                      <button
-                        type="button"
-                        onClick={() => setLibraryTab("skills")}
-                        className={`flex items-center gap-2 rounded-xl px-4 py-1.5 text-xs font-medium transition ${
-                          libraryTab === "skills"
-                            ? "bg-gradient-to-r from-teal-400/20 to-indigo-400/20 text-white ring-1 ring-teal-300/40 shadow-[0_4px_20px_-6px_rgba(45,212,191,0.45)]"
-                            : "text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        <span>Skills</span>
-                        <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200">
-                          {filteredSkills.length}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setLibraryTab("templates")}
-                        className={`flex items-center gap-2 rounded-xl px-4 py-1.5 text-xs font-medium transition ${
-                          libraryTab === "templates"
-                            ? "bg-gradient-to-r from-indigo-400/20 to-rose-400/20 text-white ring-1 ring-indigo-300/40 shadow-[0_4px_20px_-6px_rgba(129,140,248,0.45)]"
-                            : "text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        <span>Templates</span>
-                        <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200">
-                          {filteredTemplates.length}
-                        </span>
-                      </button>
+                    <div className="inline-flex items-center gap-2 rounded-2xl border border-indigo-300/30 bg-gradient-to-r from-indigo-400/15 to-teal-400/15 px-4 py-1.5 text-xs font-semibold text-white">
+                      <TemplateGridIcon className="h-3.5 w-3.5 text-indigo-200" />
+                      <span>Image Templates</span>
+                      <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200">
+                        {filteredTemplates.length}
+                      </span>
                     </div>
-
-                    {libraryTab === "skills" && (
-                      <button
-                        type="button"
-                        onClick={openSaveSkillModal}
-                        className="rounded-xl border border-teal-400/30 bg-teal-400/10 px-3 py-1.5 text-xs font-medium text-teal-200 transition hover:bg-teal-400/20"
-                      >
-                        + Save Skill
-                      </button>
-                    )}
                   </div>
 
                   {/* Category Filter Chips */}
                   <div className="studio-scroll flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
-                    {CATEGORIES.map((cat) => {
+                    {IMAGE_TEMPLATE_CATEGORIES.map((cat) => {
                       const active = selectedCategory === cat;
                       return (
                         <button
@@ -1351,120 +1467,35 @@ export default function Home() {
                 {/* Editorial Divider Title */}
                 <div className="mt-6 mb-5 flex items-center gap-3">
                   <span className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-400">
-                    {libraryTab === "skills" ? "Saved & Director Skills" : "Prompt Templates"}
+                    Curated Image Presets
                   </span>
                   <div className="h-px flex-1 bg-gradient-to-r from-white/12 via-white/[0.05] to-transparent" />
                   <span className="text-xs text-slate-500">
-                    {selectedCategory === "All" ? "One-click recipes" : selectedCategory}
+                    {selectedCategory === "All" ? "Portraits, Products, Logos, Posters, Art & Restyles" : selectedCategory}
                   </span>
                 </div>
 
-                {/* Artistic Cards Grid */}
-                {libraryTab === "skills" ? (
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    {filteredSkills.map((skill) => {
-                      const isSelected = activeSkill?.id === skill.id;
-                      return (
-                        <div
-                          key={`${selectedCategory}-${skill.id}`}
-                          onClick={() => (skill.isCustom ? runSkill(skill) : applySkill(skill))}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              if (skill.isCustom) {
-                                runSkill(skill);
-                              } else {
-                                applySkill(skill);
-                              }
-                            }
-                          }}
-                          className={`group relative cursor-pointer overflow-hidden rounded-2xl border bg-white/[0.025] backdrop-blur-md transition-all duration-200 hover:-translate-y-1 ${
-                            isSelected
-                              ? "border-teal-400/70 shadow-[0_18px_44px_-14px_rgba(45,212,191,0.5)]"
-                              : "border-white/[0.08] hover:border-teal-300/40 hover:shadow-[0_20px_44px_-16px_rgba(56,189,248,0.3)]"
-                          }`}
-                        >
-                          <div className={`relative h-32 overflow-hidden bg-gradient-to-br ${skill.gradient} p-3.5 flex flex-col justify-between`}>
-                            <div className="pointer-events-none absolute -right-6 -top-6 h-24 w-24 rounded-full bg-white/10 blur-xl transition duration-500 group-hover:scale-125 group-hover:bg-teal-300/25" />
-                            <div className="pointer-events-none absolute right-3 bottom-2 h-16 w-16 rounded-full border border-white/[0.1] transition duration-500 group-hover:scale-110" />
-                            <div className="pointer-events-none absolute -left-8 -bottom-8 h-20 w-20 rounded-full border border-white/[0.06]" />
-
-                            <div className="relative z-10 flex items-center justify-between gap-1">
-                              <span className="rounded-full border border-white/15 bg-black/35 px-2.5 py-0.5 text-[10px] font-medium text-slate-200 backdrop-blur-md">
-                                {skill.badge}
-                              </span>
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    runSkill(skill);
-                                  }}
-                                  className="sheen-btn rounded-full bg-gradient-to-r from-teal-300 to-sky-300 px-2.5 py-0.5 text-[10px] font-semibold text-slate-950 opacity-0 shadow-md transition group-hover:opacity-100 hover:brightness-105"
-                                >
-                                  Run ↗
-                                </button>
-                                {skill.isCustom && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      removeCustomSkill(skill.id);
-                                      if (activeSkill?.id === skill.id) setActiveSkill(null);
-                                    }}
-                                    title="Delete saved skill"
-                                    className="rounded-full bg-black/45 px-1.5 py-0.5 text-[10px] text-slate-300 opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/80 hover:text-white"
-                                  >
-                                    ✕
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-
-                            <div className="relative z-10 flex items-center gap-2.5">
-                              <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/15 bg-black/35 text-teal-200 backdrop-blur-md transition duration-300 group-hover:scale-105 group-hover:border-teal-300/45">
-                                <RenderCatalogIcon icon={skill.icon} className="h-4 w-4" />
-                              </div>
-                              <span className="text-[11px] font-medium text-slate-300/90">
-                                {skill.category}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="p-4">
-                            <div className="flex items-center justify-between gap-2">
-                              <h4 className="font-semibold text-sm text-slate-100 transition group-hover:text-teal-200">
-                                {skill.title}
-                              </h4>
-                              <span className="text-[11px] text-slate-500 transition group-hover:text-teal-300">
-                                {skill.isCustom ? "1-click" : "Select"}
-                              </span>
-                            </div>
-                            <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-400">
-                              {skill.description}
-                            </p>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    {filteredTemplates.map((tpl) => (
+                {/* Image Templates Cards Grid */}
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  {filteredTemplates.map((tpl) => {
+                    const isSelected = activeTemplate?.id === tpl.id;
+                    return (
                       <div
                         key={`${selectedCategory}-${tpl.id}`}
-                        onClick={() => applyTemplate(tpl)}
+                        onClick={() => selectTemplate(tpl)}
                         role="button"
                         tabIndex={0}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
-                            applyTemplate(tpl);
+                            selectTemplate(tpl);
                           }
                         }}
-                        className="group relative cursor-pointer overflow-hidden rounded-2xl border border-white/[0.08] bg-white/[0.025] backdrop-blur-md transition-all duration-200 hover:-translate-y-1 hover:border-indigo-300/45 hover:shadow-[0_20px_44px_-16px_rgba(129,140,248,0.34)]"
+                        className={`group relative cursor-pointer overflow-hidden rounded-2xl border bg-white/[0.025] backdrop-blur-md transition-all duration-200 hover:-translate-y-1 ${
+                          isSelected
+                            ? "border-indigo-400/75 shadow-[0_18px_44px_-14px_rgba(129,140,248,0.5)]"
+                            : "border-white/[0.08] hover:border-indigo-300/45 hover:shadow-[0_20px_44px_-16px_rgba(129,140,248,0.34)]"
+                        }`}
                       >
                         <div className={`relative h-32 overflow-hidden bg-gradient-to-br ${tpl.gradient} p-3.5 flex flex-col justify-between`}>
                           <div className="pointer-events-none absolute -right-5 -top-5 h-24 w-24 rounded-full bg-indigo-300/18 blur-xl transition duration-500 group-hover:scale-125" />
@@ -1474,21 +1505,14 @@ export default function Home() {
                             <span className="rounded-full border border-white/15 bg-black/35 px-2.5 py-0.5 text-[10px] font-medium text-slate-200 backdrop-blur-md">
                               {tpl.badge}
                             </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                send(tpl.prompt);
-                              }}
-                              className="sheen-btn rounded-full bg-gradient-to-r from-teal-300 to-indigo-300 px-2.5 py-0.5 text-[10px] font-semibold text-slate-950 opacity-0 shadow-md transition group-hover:opacity-100 hover:brightness-105"
-                            >
-                              Run ↗
-                            </button>
+                            <span className="sheen-btn rounded-full bg-gradient-to-r from-teal-300 to-indigo-300 px-2.5 py-0.5 text-[10px] font-semibold text-slate-950 opacity-0 shadow-md transition group-hover:opacity-100">
+                              Use Template
+                            </span>
                           </div>
 
                           <div className="relative z-10 flex items-center gap-2.5">
                             <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/15 bg-black/35 text-indigo-200 backdrop-blur-md transition duration-300 group-hover:scale-105">
-                              <RenderCatalogIcon icon={tpl.icon} className="h-4 w-4" />
+                              <RenderTemplateIcon icon={tpl.icon} className="h-4 w-4" />
                             </div>
                             <span className="text-[11px] font-medium text-slate-300/90">
                               {tpl.category}
@@ -1502,7 +1526,7 @@ export default function Home() {
                               {tpl.title}
                             </h4>
                             <span className="text-[11px] text-slate-500 transition group-hover:text-indigo-300">
-                              Use
+                              {tpl.presetConfig?.aspectRatio || "Image"}
                             </span>
                           </div>
                           <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-400">
@@ -1510,9 +1534,9 @@ export default function Home() {
                           </p>
                         </div>
                       </div>
-                    ))}
-                  </div>
-                )}
+                    );
+                  })}
+                </div>
               </section>
             </div>
           ) : (
@@ -1550,6 +1574,17 @@ export default function Home() {
                       )}
                       <p className="whitespace-pre-wrap text-sm sm:text-[15px]">{t.prompt}</p>
                     </div>
+                    {t.workflowRun && (
+                      <WorkflowStepTracker
+                        run={t.workflowRun}
+                        clarification={t.clarification}
+                        interactive={i === turns.length - 1 && !busy}
+                        busy={busy}
+                        onSubmitClarification={(answers) => handleSubmitClarification(t, answers)}
+                        onReviseStep={(step, instruction) => handleReviseStep(t, step, instruction)}
+                        onInsertAssetHandle={insertHandleByName}
+                      />
+                    )}
                     <AgentTurn
                       turn={t}
                       interactive={i === turns.length - 1 && !busy}
@@ -1562,6 +1597,8 @@ export default function Home() {
                           responseId: t.snap!.id,
                           inputRequestId: req.id,
                           answer,
+                          projectId: chatId,
+                          turnKey: t.key,
                         });
                       }}
                       onRetry={() => {
@@ -1577,7 +1614,7 @@ export default function Home() {
                             updatedAt: Date.now(),
                           });
                         }
-                        send(t.prompt, remaining, null, mediaAtt);
+                        send(t.prompt, remaining, mediaAtt);
                       }}
                     />
                   </div>
@@ -1594,6 +1631,41 @@ export default function Home() {
           </footer>
         )}
       </div>
+
+      <ProjectAssetsDrawer
+        open={assetsDrawerOpen}
+        projectId={activeChatId}
+        assets={projectAssets}
+        onClose={() => setAssetsDrawerOpen(false)}
+        onAssetsChange={(next) => {
+          if (activeChatId) setAssetsForProject(activeChatId, next);
+        }}
+        onInsertHandle={insertHandleByName}
+        onRegenerateAsset={(asset) => {
+          if (!asset.sourceStepId || busy || !activeChatId) return;
+          const matchingTurn = turns.find((tr) =>
+            tr.workflowRun?.steps.some((st) => st.id === asset.sourceStepId),
+          );
+          if (matchingTurn) {
+            send(`Regenerate @${asset.handle} with a refined variation`, turns, undefined, {
+              reviseStepId: asset.sourceStepId,
+              targetTurnKey: matchingTurn.key,
+            });
+          } else {
+            insertHandleByName(asset.handle);
+          }
+        }}
+        openAddModalTrigger={addAssetModalOpen}
+        onCloseAddModalTrigger={() => setAddAssetModalOpen(false)}
+      />
+
+      <TemplateLibraryModal
+        open={libraryModalOpen}
+        templates={templatesCatalog}
+        activeTemplateId={activeTemplate?.id}
+        onClose={() => setLibraryModalOpen(false)}
+        onSelectTemplate={(tpl) => selectTemplate(tpl)}
+      />
     </div>
   );
 }
@@ -1709,7 +1781,10 @@ function Media({ url, mime, mediaType }: { url: string; mime: string; mediaType:
     try {
       const extFromMime = mime.split("/")[1]?.split(";")[0]?.replace(/[^a-z0-9]/gi, "") || (kind === "video" ? "mp4" : "png");
       const filename = `creative-agent-${Date.now()}.${extFromMime}`;
-      const res = await fetch(`/api/download?url=${encodeURIComponent(url)}&name=${encodeURIComponent(filename)}`);
+      const downloadUrl = url.startsWith("/")
+        ? url
+        : `/api/download?url=${encodeURIComponent(url)}&name=${encodeURIComponent(filename)}`;
+      const res = await fetch(downloadUrl);
       if (!res.ok) throw new Error("Download failed");
       const blob = await res.blob();
       const objectUrl = URL.createObjectURL(blob);
@@ -1747,19 +1822,7 @@ function Media({ url, mime, mediaType }: { url: string; mime: string; mediaType:
   if (kind === "image") {
     return (
       <div className={box}>
-        <div className="relative">
-          <img src={url} alt="generated" className="w-full" />
-          <button
-            type="button"
-            onClick={handleDownload}
-            disabled={downloading}
-            title="Download image"
-            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white opacity-90 backdrop-blur-md transition hover:border-teal-300/60 hover:bg-teal-300 hover:text-slate-950 group-hover:opacity-100 disabled:opacity-50"
-          >
-            <DownloadIcon className="h-3.5 w-3.5" />
-            <span>{downloading ? "…" : "Download"}</span>
-          </button>
-        </div>
+        <img src={url} alt="generated" className="w-full" />
         {actionsBar}
       </div>
     );
@@ -1907,67 +1970,6 @@ function InputCard({ req, disabled, onAnswer }: { req: AgentInputRequest; disabl
   );
 }
 
-function Spinner() {
-  return <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-white/20 border-t-teal-300" />;
-}
-
-function RenderCatalogIcon({ icon, className }: { icon: CatalogIcon; className?: string }) {
-  switch (icon) {
-    case "film":
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-          <rect x="3" y="5" width="18" height="14" rx="2" />
-          <path d="M7 5v14M17 5v14M3 9.5h4M3 14.5h4M17 9.5h4M17 14.5h4" />
-        </svg>
-      );
-    case "megaphone":
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-          <path d="M3 11v2a1 1 0 0 0 1 1h2l4 5h2l-2-5h3l7 3V7l-7 3H4a1 1 0 0 0-1 1Z" />
-        </svg>
-      );
-    case "shopping":
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-          <path d="M6 7h12l-1 12H7L6 7Z" />
-          <path d="M9 7a3 3 0 0 1 6 0" />
-        </svg>
-      );
-    case "palette":
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-          <path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H13a1.5 1.5 0 0 1 0-3h3a5 5 0 0 0 5-5 5 5 0 0 0-9-2Z" />
-          <circle cx="8" cy="10" r="1" fill="currentColor" />
-          <circle cx="11" cy="7.5" r="1" fill="currentColor" />
-        </svg>
-      );
-    case "wand":
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-          <path d="m15 4 5 5L8 21l-5-5L15 4Z" />
-          <path d="m12 7 5 5" />
-        </svg>
-      );
-    case "camera":
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-          <path d="M4 8h3l2-2h6l2 2h3v11H4V8Z" />
-          <circle cx="12" cy="13.5" r="3" />
-        </svg>
-      );
-    case "music":
-      return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-          <path d="M9 18V6l10-2v12" />
-          <circle cx="6.5" cy="18" r="2.5" />
-          <circle cx="16.5" cy="16" r="2.5" />
-        </svg>
-      );
-    default:
-      return <SparklesIcon className={className} />;
-  }
-}
-
 function DownloadIcon({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
@@ -1982,14 +1984,6 @@ function PrismIcon({ className }: { className?: string }) {
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
       <path d="M12 3 3 18h18L12 3Z" />
       <path d="M12 3v15M12 12l9 6M12 12l-9 6" opacity="0.6" />
-    </svg>
-  );
-}
-
-function SparklesIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-      <path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z" />
     </svg>
   );
 }
@@ -2020,11 +2014,13 @@ function PlusChatIcon({ className }: { className?: string }) {
   );
 }
 
-function SkillBookIcon({ className }: { className?: string }) {
+function TemplateGridIcon({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-      <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5V5.5Z" />
-      <path d="M8 7h8M8 11h5" />
+      <rect x="3" y="3" width="8" height="8" rx="1.5" />
+      <rect x="13" y="3" width="8" height="8" rx="1.5" />
+      <rect x="3" y="13" width="8" height="8" rx="1.5" />
+      <rect x="13" y="13" width="8" height="8" rx="1.5" />
     </svg>
   );
 }
@@ -2046,19 +2042,21 @@ function ModelSelector({
   direction = "down",
   compact = false,
 }: {
-  imageModel: string;
-  videoModel: string;
+  imageModel?: string;
+  videoModel?: string;
   onImageChange: (id: string) => void;
   onVideoChange: (id: string) => void;
   direction?: "down" | "up";
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<"image" | "video">("image");
+  const [tab, setTab] = useState<"image" | "video">(
+    videoModel && !imageModel ? "video" : "image",
+  );
   const rootRef = useRef<HTMLDivElement>(null);
 
-  const selectedImage = IMAGE_MODELS.find((m) => m.id === imageModel) ?? IMAGE_MODELS[0];
-  const selectedVideo = VIDEO_MODELS.find((m) => m.id === videoModel) ?? VIDEO_MODELS[0];
+  const selectedImage = IMAGE_MODELS.find((m) => m.id === imageModel) ?? null;
+  const selectedVideo = VIDEO_MODELS.find((m) => m.id === videoModel) ?? null;
 
   useEffect(() => {
     if (!open) return;
@@ -2088,17 +2086,24 @@ function ModelSelector({
     return "border-rose-400/30 bg-rose-400/12 text-rose-200";
   };
 
-  const currentImg = splitLabel(selectedImage.label);
-  const currentVid = splitLabel(selectedVideo.label);
+  const activeKind = selectedVideo && !selectedImage ? "Video" : selectedImage ? "Image" : null;
+  const activeName = selectedImage
+    ? splitLabel(selectedImage.label).name
+    : selectedVideo
+      ? splitLabel(selectedVideo.label).name
+      : "Select model";
 
   return (
     <div ref={rootRef} className="relative">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          setTab(videoModel && !imageModel ? "video" : "image");
+          setOpen((v) => !v);
+        }}
         aria-expanded={open}
         aria-haspopup="listbox"
-        title="Image and video models"
+        title="Select image or video model"
         className={`group flex items-center gap-2 rounded-full border backdrop-blur-xl transition-all duration-200 ${
           compact ? "h-8 px-2.5 text-[11px]" : "h-9 px-3 text-xs sm:text-sm"
         } ${
@@ -2107,10 +2112,19 @@ function ModelSelector({
             : "border-white/12 bg-white/[0.04] text-slate-200 hover:-translate-y-0.5 hover:border-teal-300/40 hover:bg-white/[0.08] hover:text-white"
         }`}
       >
-        <span className="h-2 w-2 rounded-full bg-gradient-to-r from-teal-300 to-indigo-300 shadow-[0_0_8px_rgba(45,212,191,0.8)]" />
-        <span className="max-w-[170px] truncate font-medium sm:max-w-none">
-          {currentImg.name} · {currentVid.name}
-        </span>
+        <span
+          className={`h-2 w-2 rounded-full ${
+            activeKind === "Video"
+              ? "bg-indigo-300 shadow-[0_0_8px_rgba(129,140,248,0.8)]"
+              : "bg-teal-300 shadow-[0_0_8px_rgba(45,212,191,0.8)]"
+          }`}
+        />
+        <span className="max-w-[170px] truncate font-medium sm:max-w-none">{activeName}</span>
+        {activeKind && (
+          <span className="hidden rounded-full bg-white/[0.08] px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-slate-300 sm:inline">
+            {activeKind}
+          </span>
+        )}
         <svg
           viewBox="0 0 20 20"
           fill="none"
@@ -2158,7 +2172,7 @@ function ModelSelector({
           {tab === "image" ? (
             <div className="space-y-1">
               {IMAGE_MODELS.map((m) => {
-                const active = m.id === selectedImage.id;
+                const active = m.id === selectedImage?.id;
                 const { tier, name } = splitLabel(m.label);
                 return (
                   <button
@@ -2203,7 +2217,7 @@ function ModelSelector({
           ) : (
             <div className="space-y-1">
               {VIDEO_MODELS.map((m) => {
-                const active = m.id === selectedVideo.id;
+                const active = m.id === selectedVideo?.id;
                 const { tier, name } = splitLabel(m.label);
                 return (
                   <button

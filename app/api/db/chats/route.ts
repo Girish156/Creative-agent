@@ -62,6 +62,8 @@ export async function GET() {
       id: c.id,
       conversationId: c.conversation_id ?? undefined,
       title: c.title || "Untitled creation",
+      imageModel: c.image_model ?? undefined,
+      videoModel: c.video_model ?? undefined,
       turns: turnsByChat.get(c.id) ?? [],
       updatedAt: Date.parse(c.updated_at) || Date.now(),
     }));
