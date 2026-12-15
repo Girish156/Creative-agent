@@ -14,7 +14,85 @@ export type StoredMediaResult = {
   falUrl: string | null;
   storagePath: string | null;
   storedInDb: boolean;
+  width?: number;
+  height?: number;
+  durationSeconds?: number;
 };
+
+function extractImageDimensions(buf: Buffer): { width: number; height: number } | undefined {
+  if (buf.length < 24) return undefined;
+
+  // PNG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // WebP
+  if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP" && buf.length >= 30) {
+    const chunk = buf.toString("ascii", 12, 16);
+    if (chunk === "VP8X") {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8 " && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8L" && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) {
+        i += 1;
+        continue;
+      }
+      const marker = buf[i + 1];
+      if (
+        marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3 ||
+        marker === 0xc5 || marker === 0xc6 || marker === 0xc7 ||
+        marker === 0xc9 || marker === 0xca || marker === 0xcb ||
+        marker === 0xcd || marker === 0xce || marker === 0xcf
+      ) {
+        const height = buf.readUInt16BE(i + 5);
+        const width = buf.readUInt16BE(i + 7);
+        if (width > 0 && height > 0) return { width, height };
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      const len = buf.readUInt16BE(i + 2);
+      if (len < 2) break;
+      i += 2 + len;
+    }
+  }
+
+  return undefined;
+}
+
+function extractMp4DurationSeconds(buf: Buffer): number | undefined {
+  const idx = buf.indexOf("mvhd", 0, "ascii");
+  if (idx < 4 || idx + 28 >= buf.length) return undefined;
+  const contentStart = idx + 4;
+  const version = buf[contentStart];
+  if (version === 0 && contentStart + 20 <= buf.length) {
+    const timescale = buf.readUInt32BE(contentStart + 12);
+    const duration = buf.readUInt32BE(contentStart + 16);
+    if (timescale > 0 && duration > 0) return duration / timescale;
+  } else if (version === 1 && contentStart + 32 <= buf.length) {
+    const timescale = buf.readUInt32BE(contentStart + 20);
+    const duration = Number(buf.readBigUInt64BE(contentStart + 24));
+    if (timescale > 0 && duration > 0) return duration / timescale;
+  }
+  return undefined;
+}
 
 function extFromMime(mimeType: string, fallback = "bin"): string {
   const sub = mimeType.split("/")[1]?.split(";")[0]?.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -40,6 +118,7 @@ async function ensurePublicBucket() {
 
 export async function persistMediaBufferToDb(input: {
   projectId?: string | null;
+  userId?: string | null;
   turnKey?: string | null;
   source: "upload" | "generated";
   mediaType: "image" | "video" | "audio" | "file";
@@ -48,6 +127,10 @@ export async function persistMediaBufferToDb(input: {
   buffer: Buffer;
   falUrl?: string | null;
 }): Promise<StoredMediaResult> {
+  const dims = input.mediaType === "image" ? extractImageDimensions(input.buffer) : undefined;
+  const durationSeconds =
+    input.mediaType === "video" ? extractMp4DurationSeconds(input.buffer) : undefined;
+
   const fallbackUrl = input.falUrl ?? "";
   const supabase = getSupabaseServerClient();
   if (!supabase) {
@@ -58,12 +141,14 @@ export async function persistMediaBufferToDb(input: {
       falUrl: input.falUrl ?? null,
       storagePath: null,
       storedInDb: false,
+      ...(dims ?? {}),
+      ...(durationSeconds ? { durationSeconds } : {}),
     };
   }
 
   const projectId = input.projectId?.trim() || null;
   if (projectId) {
-    await ensureChatExists(supabase, projectId);
+    await ensureChatExists(supabase, projectId, undefined, input.userId);
   }
 
   const id = crypto.randomUUID();
@@ -96,6 +181,7 @@ export async function persistMediaBufferToDb(input: {
     const { error: insertErr } = await supabase.from("media_assets").insert({
       id,
       project_id: projectId,
+      user_id: input.userId ?? null,
       turn_key: input.turnKey ?? null,
       source: input.source,
       media_type: input.mediaType,
@@ -118,6 +204,8 @@ export async function persistMediaBufferToDb(input: {
         falUrl: input.falUrl ?? null,
         storagePath: publicUrl ? storagePath : null,
         storedInDb: true,
+        ...(dims ?? {}),
+        ...(durationSeconds ? { durationSeconds } : {}),
       };
     }
   } catch {
@@ -131,12 +219,15 @@ export async function persistMediaBufferToDb(input: {
     falUrl: input.falUrl ?? null,
     storagePath: publicUrl ? storagePath : null,
     storedInDb: Boolean(publicUrl),
+    ...(dims ?? {}),
+    ...(durationSeconds ? { durationSeconds } : {}),
   };
 }
 
 export async function persistRemoteMediaUrlToDb(input: {
   url: string;
   projectId?: string | null;
+  userId?: string | null;
   turnKey?: string | null;
   source: "upload" | "generated";
   mediaType: "image" | "video" | "audio" | "file";
@@ -162,10 +253,11 @@ export async function persistRemoteMediaUrlToDb(input: {
       const supabase = getSupabaseServerClient();
       if (supabase) {
         const id = crypto.randomUUID();
-        if (input.projectId) await ensureChatExists(supabase, input.projectId);
+        if (input.projectId) await ensureChatExists(supabase, input.projectId, undefined, input.userId);
         const { error } = await supabase.from("media_assets").insert({
           id,
           project_id: input.projectId ?? null,
+          user_id: input.userId ?? null,
           turn_key: input.turnKey ?? null,
           source: input.source,
           media_type: input.mediaType,
@@ -202,6 +294,7 @@ export async function persistRemoteMediaUrlToDb(input: {
 
     return await persistMediaBufferToDb({
       projectId: input.projectId,
+      userId: input.userId,
       turnKey: input.turnKey,
       source: input.source,
       mediaType: input.mediaType,

@@ -1,3 +1,9 @@
+import {
+  getSessionFromCookies,
+  getUserOwnedChatIds,
+  isMissingUserIdColumnError,
+  recordUserOwnedChatId,
+} from "@/lib/auth";
 import { getSupabaseServerClient, type ChatRow, type ChatTurnRow } from "@/lib/supabase";
 import type { RecentChat, StoredTurn } from "@/lib/catalog";
 
@@ -12,17 +18,44 @@ type ChatPayload = {
 };
 
 export async function GET() {
+  const session = await getSessionFromCookies();
+  if (!session) {
+    return Response.json({ configured: true, chats: [] });
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return Response.json({ configured: false, chats: [] });
   }
 
   try {
-    const { data: chatRows, error: chatError } = await supabase
+    let chatRows: unknown[] | null = null;
+    let chatError: { code?: string; message: string } | null = null;
+
+    const scopedRes = await supabase
       .from("chats")
-      .select("id, conversation_id, title, image_model, video_model, created_at, updated_at")
+      .select("id, user_id, conversation_id, title, image_model, video_model, created_at, updated_at")
+      .eq("user_id", session.id)
       .order("updated_at", { ascending: false })
       .limit(25);
+
+    chatRows = scopedRes.data;
+    chatError = scopedRes.error;
+
+    if (chatError && isMissingUserIdColumnError(chatError)) {
+      const ownedIds = await getUserOwnedChatIds(session.id);
+      if (ownedIds.length === 0) {
+        return Response.json({ configured: true, chats: [] });
+      }
+      const fallbackRes = await supabase
+        .from("chats")
+        .select("id, conversation_id, title, image_model, video_model, created_at, updated_at")
+        .in("id", ownedIds)
+        .order("updated_at", { ascending: false })
+        .limit(25);
+      chatRows = fallbackRes.data;
+      chatError = fallbackRes.error;
+    }
 
     if (chatError) {
       return Response.json({ configured: true, chats: [], error: chatError.message }, { status: 500 });
@@ -78,6 +111,11 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  const session = await getSessionFromCookies();
+  if (!session) {
+    return Response.json({ error: "Please log in to save chats." }, { status: 401 });
+  }
+
   const supabase = getSupabaseServerClient();
   if (!supabase) {
     return Response.json({ configured: false, ok: false }, { status: 200 });
@@ -94,21 +132,59 @@ export async function POST(req: Request) {
       typeof body.updatedAt === "number" && Number.isFinite(body.updatedAt) ? body.updatedAt : Date.now(),
     ).toISOString();
 
-    const { error: chatError } = await supabase.from("chats").upsert(
-      {
-        id: chatId,
-        conversation_id: body.conversationId ?? null,
-        title: (body.title ?? "").trim() || "Untitled creation",
-        image_model: body.imageModel ?? null,
-        video_model: body.videoModel ?? null,
-        updated_at: nowIso,
-      },
-      { onConflict: "id" },
-    );
+    const { data: existingRow, error: existingErr } = await supabase
+      .from("chats")
+      .select("id, user_id")
+      .eq("id", chatId)
+      .maybeSingle();
+
+    if (!existingErr && existingRow) {
+      const ownerId = (existingRow as { user_id?: string | null }).user_id;
+      if (ownerId && ownerId !== session.id) {
+        return Response.json({ error: "Forbidden" }, { status: 403 });
+      }
+      if (!ownerId) {
+        const ownedIds = await getUserOwnedChatIds(session.id);
+        if (!ownedIds.includes(chatId)) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+      }
+    }
+
+    const basePayload = {
+      id: chatId,
+      conversation_id: body.conversationId ?? null,
+      title: (body.title ?? "").trim() || "Untitled creation",
+      image_model: body.imageModel ?? null,
+      video_model: body.videoModel ?? null,
+      updated_at: nowIso,
+    };
+
+    let { error: chatError } = await supabase
+      .from("chats")
+      .upsert({ ...basePayload, user_id: session.id }, { onConflict: "id" });
+
+    if (chatError && isMissingUserIdColumnError(chatError)) {
+      const { data: legacyExisting } = await supabase
+        .from("chats")
+        .select("id")
+        .eq("id", chatId)
+        .maybeSingle();
+      if (legacyExisting) {
+        const ownedIds = await getUserOwnedChatIds(session.id);
+        if (!ownedIds.includes(chatId)) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+      }
+      const retry = await supabase.from("chats").upsert(basePayload, { onConflict: "id" });
+      chatError = retry.error;
+    }
 
     if (chatError) {
       return Response.json({ error: chatError.message }, { status: 500 });
     }
+
+    await recordUserOwnedChatId(session.id, chatId);
 
     const turns = Array.isArray(body.turns) ? body.turns : [];
     const currentKeys = new Set(turns.map((t) => t.key).filter(Boolean));

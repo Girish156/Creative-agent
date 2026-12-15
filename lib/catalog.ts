@@ -212,6 +212,11 @@ export function upsertRecent(chat: RecentChat) {
   void flushChatToSupabase(chat.id);
 }
 
+export function clearRecentsState() {
+  queuedChatPayloads.clear();
+  setRecentsState(EMPTY_RECENTS);
+}
+
 export function removeRecent(id: string) {
   queuedChatPayloads.delete(id);
   setRecentsState(getRecentsSnapshot().filter((c) => c.id !== id));

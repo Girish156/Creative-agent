@@ -175,41 +175,41 @@ export function ProjectAssetsDrawer({
           <form
             onSubmit={submitNewAsset}
             onClick={(e) => e.stopPropagation()}
-            className="animate-pop-in w-full max-w-md rounded-2xl border border-white/14 bg-[#0b0e18]/95 p-5 shadow-2xl backdrop-blur-2xl"
+            className="prism-glass-strong animate-pop-in w-full max-w-md rounded-[26px] p-5"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">Add Project Asset</h3>
+              <h3 className="font-display text-sm font-bold text-[var(--ink)]">Add Project Asset</h3>
               <button
                 type="button"
                 onClick={closeAddModal}
-                className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                className="rounded-full p-1 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 ✕
               </button>
             </div>
-            <p className="mt-1 text-xs text-slate-400">
-              Save a character, product, or visual reference to reuse with <code className="text-teal-300">@Handle</code>.
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              Save a character, product, or visual reference to reuse with <code className="font-semibold text-[var(--violet)]">@Handle</code>.
             </p>
 
             <div className="mt-4 space-y-3">
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-300">@Handle</label>
+                  <label className="mb-1 block text-[11px] font-semibold text-[var(--ink)]">@Handle</label>
                   <input
                     type="text"
                     required
                     value={newHandle}
                     onChange={(e) => setNewHandle(e.target.value)}
                     placeholder="e.g. Arun or HeroShoe"
-                    className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-teal-400/60"
+                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none focus:border-[var(--violet)]"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-300">Asset Type</label>
+                  <label className="mb-1 block text-[11px] font-semibold text-[var(--ink)]">Asset Type</label>
                   <select
                     value={newType}
                     onChange={(e) => setNewType(e.target.value as ProjectAssetType)}
-                    className="w-full rounded-xl border border-white/12 bg-slate-950 px-3 py-2 text-xs text-white outline-none focus:border-teal-400/60"
+                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface-strong)] px-3 py-2 text-xs text-[var(--ink)] outline-none focus:border-[var(--violet)]"
                   >
                     <option value="character">Character</option>
                     <option value="product">Product</option>
@@ -223,7 +223,7 @@ export function ProjectAssetsDrawer({
 
               <div>
                 <div className="mb-1 flex items-center justify-between">
-                  <label className="text-[11px] font-medium text-slate-300">Reference Media (optional)</label>
+                  <label className="text-[11px] font-semibold text-[var(--ink)]">Reference Media (optional)</label>
                   <input
                     ref={fileRef}
                     type="file"
@@ -235,7 +235,7 @@ export function ProjectAssetsDrawer({
                     type="button"
                     disabled={uploading}
                     onClick={() => fileRef.current?.click()}
-                    className="text-[11px] font-medium text-teal-300 hover:text-teal-200 disabled:opacity-50"
+                    className="text-[11px] font-semibold text-[var(--violet)] hover:underline disabled:opacity-50"
                   >
                     {uploading ? "Uploading…" : "+ Upload File"}
                   </button>
@@ -245,12 +245,12 @@ export function ProjectAssetsDrawer({
                   value={newUrl}
                   onChange={(e) => setNewUrl(e.target.value)}
                   placeholder="https://... or upload an image/video above"
-                  className="w-full rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-teal-400/60"
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none focus:border-[var(--violet)]"
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                <label className="mb-1 block text-[11px] font-semibold text-[var(--ink)]">
                   Continuity Details / Visual Description
                 </label>
                 <textarea
@@ -258,7 +258,7 @@ export function ProjectAssetsDrawer({
                   value={newDescription}
                   onChange={(e) => setNewDescription(e.target.value)}
                   placeholder="e.g. Wearing olive linen jacket, curly dark hair, warm studio rim lighting..."
-                  className="w-full resize-none rounded-xl border border-white/12 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-teal-400/60"
+                  className="w-full resize-none rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--ink)] outline-none focus:border-[var(--violet)]"
                 />
               </div>
             </div>
@@ -267,14 +267,14 @@ export function ProjectAssetsDrawer({
               <button
                 type="button"
                 onClick={closeAddModal}
-                className="rounded-xl border border-white/12 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/10"
+                className="rounded-full border border-[var(--line)] px-3 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={submitting || uploading || !newHandle.trim()}
-                className="rounded-xl bg-gradient-to-r from-teal-300 to-sky-300 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:brightness-105 disabled:opacity-40"
+                className="prism-create-btn rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-40"
               >
                 {submitting ? "Saving…" : "Save @Asset"}
               </button>
@@ -284,40 +284,40 @@ export function ProjectAssetsDrawer({
       )}
 
       {open && (
-        <aside className="flex w-80 shrink-0 flex-col border-l border-white/[0.08] bg-[#090c14]/90 backdrop-blur-2xl">
-          <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
+        <aside className="prism-glass flex w-80 shrink-0 flex-col border-y-0 border-r-0">
+          <div className="flex items-center justify-between border-b border-[var(--line)] px-4 py-3">
             <div>
-              <h2 className="text-xs font-semibold tracking-wide text-white">Project Assets</h2>
-              <p className="text-[10px] text-slate-400">Type @ in chat to reference</p>
+              <h2 className="font-display text-xs font-bold tracking-wide text-[var(--ink)]">Project Assets</h2>
+              <p className="text-[10px] text-[var(--muted)]">Type @ in chat to reference</p>
             </div>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setAddOpen(true)}
-                className="rounded-lg border border-teal-400/35 bg-teal-400/15 px-2.5 py-1 text-[11px] font-semibold text-teal-200 hover:bg-teal-300 hover:text-slate-950"
+                className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--violet)] hover:bg-[var(--violet)] hover:text-white"
               >
                 + Add
               </button>
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                className="rounded-full p-1 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 ✕
               </button>
             </div>
           </div>
 
-          <div className="studio-scroll flex gap-1 overflow-x-auto border-b border-white/[0.06] px-3 py-2">
+          <div className="studio-scroll flex gap-1 overflow-x-auto border-b border-[var(--line)] px-3 py-2">
             {ASSET_FILTERS.map((f) => (
               <button
                 key={f.value}
                 type="button"
                 onClick={() => setFilter(f.value)}
-                className={`shrink-0 rounded-lg px-2 py-1 text-[10px] font-medium transition ${
+                className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-semibold transition ${
                   filter === f.value
-                    ? "bg-teal-400/20 text-teal-200 ring-1 ring-teal-400/35"
-                    : "text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
+                    ? "bg-[var(--ink)] text-[var(--bg)]"
+                    : "text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
                 }`}
               >
                 {f.label}
@@ -327,15 +327,15 @@ export function ProjectAssetsDrawer({
 
           <div className="studio-scroll flex-1 space-y-2.5 overflow-y-auto p-3">
             {filteredAssets.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-white/10 px-4 py-8 text-center">
-                <p className="text-xs font-medium text-slate-300">No assets yet</p>
-                <p className="mt-1 text-[11px] text-slate-500">
+              <div className="rounded-2xl border border-dashed border-[var(--line)] px-4 py-8 text-center">
+                <p className="text-xs font-medium text-[var(--ink)]">No assets yet</p>
+                <p className="mt-1 text-[11px] text-[var(--muted)]">
                   Generated images/videos and uploaded references automatically appear here with @handles.
                 </p>
                 <button
                   type="button"
                   onClick={() => setAddOpen(true)}
-                  className="mt-3 rounded-xl border border-teal-400/30 bg-teal-400/10 px-3 py-1.5 text-[11px] font-medium text-teal-200 hover:bg-teal-400/20"
+                  className="mt-3 rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-3 py-1.5 text-[11px] font-semibold text-[var(--violet)] hover:border-[#4f46e5]/45 hover:bg-[#4f46e5]/10"
                 >
                   + Create Character / Product
                 </button>
@@ -355,13 +355,13 @@ export function ProjectAssetsDrawer({
                 return (
                   <div
                     key={asset.id}
-                    className="group overflow-hidden rounded-2xl border border-white/[0.08] bg-white/[0.03] p-2.5 transition hover:border-teal-400/35"
+                    className="group overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-2.5 transition hover:border-[#4f46e5]/45"
                   >
                     {isImg && (
                       <img
                         src={asset.storageUrl}
                         alt={asset.handle}
-                        className="mb-2 h-28 w-full rounded-xl object-cover ring-1 ring-white/10"
+                        className="mb-2 h-28 w-full rounded-xl object-cover ring-1 ring-[var(--line)]"
                       />
                     )}
                     {isVid && (
@@ -370,7 +370,7 @@ export function ProjectAssetsDrawer({
                         muted
                         playsInline
                         controls
-                        className="mb-2 h-28 w-full rounded-xl bg-black object-cover ring-1 ring-white/10"
+                        className="mb-2 h-28 w-full rounded-xl bg-black object-cover ring-1 ring-[var(--line)]"
                       />
                     )}
 
@@ -386,13 +386,13 @@ export function ProjectAssetsDrawer({
                               if (e.key === "Escape") setEditingId(null);
                             }}
                             autoFocus
-                            className="w-full rounded-lg border border-teal-400/50 bg-black/50 px-2 py-0.5 text-xs text-white outline-none"
+                            className="w-full rounded-lg border border-[var(--violet)] bg-[var(--surface-strong)] px-2 py-0.5 text-xs text-[var(--ink)] outline-none"
                           />
                           <button
                             type="button"
                             disabled={savingId === asset.id}
                             onClick={() => void saveRename(asset.id)}
-                            className="rounded-lg bg-teal-300 px-2 py-0.5 text-[10px] font-semibold text-slate-950"
+                            className="rounded-lg bg-[var(--violet)] px-2 py-0.5 text-[10px] font-semibold text-white"
                           >
                             {savingId === asset.id ? <Spinner className="h-3 w-3" /> : "Save"}
                           </button>
@@ -403,11 +403,11 @@ export function ProjectAssetsDrawer({
                             type="button"
                             onClick={() => onInsertHandle(asset.handle)}
                             title="Insert @handle into chat"
-                            className="truncate text-xs font-semibold text-teal-200 hover:text-teal-100"
+                            className="truncate text-xs font-semibold text-[var(--violet)] hover:underline"
                           >
                             @{asset.handle}
                           </button>
-                          <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[9px] uppercase text-slate-300">
+                          <span className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[9px] uppercase text-[var(--muted)]">
                             {asset.assetType}
                           </span>
                         </>
@@ -415,16 +415,16 @@ export function ProjectAssetsDrawer({
                     </div>
 
                     {(asset.metadata?.description || asset.metadata?.prompt) && (
-                      <p className="mt-1 line-clamp-2 text-[11px] text-slate-400">
+                      <p className="mt-1 line-clamp-2 text-[11px] text-[var(--muted)]">
                         {String(asset.metadata.description || asset.metadata.prompt)}
                       </p>
                     )}
 
-                    <div className="mt-2 flex items-center gap-1.5 border-t border-white/[0.06] pt-2 text-[10px]">
+                    <div className="mt-2 flex items-center gap-1.5 border-t border-[var(--line)] pt-2 text-[10px]">
                       <button
                         type="button"
                         onClick={() => onInsertHandle(asset.handle)}
-                        className="rounded-lg bg-teal-400/12 px-2 py-1 font-medium text-teal-200 hover:bg-teal-300 hover:text-slate-950"
+                        className="rounded-full bg-[#4f46e5]/10 px-2 py-1 font-semibold text-[var(--violet)] hover:bg-[var(--violet)] hover:text-white"
                       >
                         Insert @
                       </button>
@@ -434,7 +434,7 @@ export function ProjectAssetsDrawer({
                           setEditingId(asset.id);
                           setHandleDraft(asset.handle);
                         }}
-                        className="rounded-lg border border-white/10 px-2 py-1 text-slate-300 hover:bg-white/10"
+                        className="rounded-full border border-[var(--line)] px-2 py-1 text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
                       >
                         Rename
                       </button>
@@ -442,7 +442,7 @@ export function ProjectAssetsDrawer({
                         <button
                           type="button"
                           onClick={() => onRegenerateAsset(asset)}
-                          className="rounded-lg border border-indigo-400/30 bg-indigo-400/10 px-2 py-1 text-indigo-200 hover:bg-indigo-400/20"
+                          className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2 py-1 text-[var(--ink)] hover:border-[#4f46e5]/45"
                         >
                           Regen
                         </button>
@@ -450,7 +450,7 @@ export function ProjectAssetsDrawer({
                       <button
                         type="button"
                         onClick={() => void deleteAsset(asset.id)}
-                        className="ml-auto rounded-lg px-1.5 py-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-200"
+                        className="ml-auto rounded-full px-1.5 py-1 text-[var(--muted)] hover:bg-rose-500/10 hover:text-rose-500"
                         title="Delete asset"
                       >
                         ✕

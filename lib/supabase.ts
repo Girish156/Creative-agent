@@ -1,7 +1,16 @@
+import dns from "node:dns";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+
+// Prefer IPv4 on networks with NAT64 IPv6 DNS (e.g. mobile hotspots) so server fetches don't hang
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {
+  // Ignore in non-Node runtimes
+}
 
 export type ChatRow = {
   id: string;
+  user_id?: string | null;
   conversation_id: string | null;
   title: string;
   image_model: string | null;
@@ -49,6 +58,25 @@ export function getSupabaseConfig() {
 
 export function isSupabaseConfigured(): boolean {
   return getSupabaseConfig().configured;
+}
+
+export function hasSupabaseAdminKey(): boolean {
+  const { key } = getSupabaseConfig();
+  if (!key) return false;
+  if (key.startsWith("sb_secret_")) return true;
+  if (key.startsWith("sb_publishable_")) return false;
+  const parts = key.split(".");
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as {
+        role?: string;
+      };
+      return payload.role === "service_role";
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function getSupabaseServerClient(): SupabaseClient | null {

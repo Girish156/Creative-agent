@@ -1,23 +1,37 @@
 "use client";
 
 import { useState } from "react";
+import {
+  Button,
+  Buttons,
+  Card,
+  CardHeader,
+  FormControl,
+  Input,
+  Label,
+  RadioGroup,
+  RadioItem,
+  Tag,
+} from "@openuidev/react-ui";
 import type {
   ClarificationPayload,
   WorkflowRunRecord,
   WorkflowStepRecord,
 } from "@/lib/templates-types";
 import { Spinner } from "@/app/components/TemplateIcons";
+import { OpenUIScope } from "@/app/components/OpenUITheme";
 
 const RUN_STATUS_STYLE: Record<string, string> = {
-  clarifying: "border-amber-400/35 bg-amber-400/15 text-amber-200",
-  running: "border-sky-400/35 bg-sky-400/15 text-sky-200",
-  completed: "border-emerald-400/35 bg-emerald-400/15 text-emerald-200",
-  failed: "border-rose-400/35 bg-rose-400/15 text-rose-200",
+  clarifying: "border-amber-500/40 bg-amber-500/12 text-[var(--ink)]",
+  running: "border-[#4f46e5]/35 bg-[#4f46e5]/12 text-[var(--ink)]",
+  completed: "border-emerald-500/40 bg-emerald-500/12 text-[var(--ink)]",
+  failed: "border-rose-500/40 bg-rose-500/12 text-[var(--ink)]",
 };
 
 export function WorkflowStepTracker({
   run,
   clarification,
+  themeMode = "light",
   interactive,
   busy,
   onSubmitClarification,
@@ -26,6 +40,7 @@ export function WorkflowStepTracker({
 }: {
   run: WorkflowRunRecord;
   clarification?: ClarificationPayload;
+  themeMode?: "light" | "dark";
   interactive: boolean;
   busy: boolean;
   onSubmitClarification: (answers: Record<string, string>) => void;
@@ -42,39 +57,38 @@ export function WorkflowStepTracker({
 
   return (
     <div className="space-y-3">
-      <div className="overflow-hidden rounded-2xl border border-white/10 bg-white/[0.03] backdrop-blur-md">
+      <div className="prism-glass overflow-hidden rounded-[22px]">
         {/* Card Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-3.5 py-2.5">
           <div className="flex items-center gap-2">
-            <span className="h-2 w-2 rounded-full bg-gradient-to-r from-teal-300 to-indigo-300" />
-            <span className="text-xs font-semibold text-white">
+            <span className="h-2 w-2 rounded-full bg-[#4f46e5]" />
+            <span className="text-xs font-semibold text-[var(--ink)]">
               {run.templateTitle || "Image Generation Workflow"}
             </span>
           </div>
           <span
-            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${
-              RUN_STATUS_STYLE[run.status] ?? "border-white/15 bg-white/10 text-slate-300"
-            }`}
+            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${RUN_STATUS_STYLE[run.status] ?? "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)]"
+              }`}
           >
             {run.status === "running" ? "In Progress" : run.status}
           </span>
         </div>
 
         {/* Stepper Pills */}
-        <div className="grid grid-cols-2 gap-1.5 border-b border-white/[0.06] bg-black/20 p-2.5 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-1.5 border-b border-[var(--line)] bg-[var(--surface-subtle)] p-2.5 sm:grid-cols-4">
           {run.steps.map((step) => {
             const isExpanded = expandedStepId === step.id;
             const icon =
               step.status === "completed" ? (
-                <span className="text-emerald-300">✓</span>
+                <span className="text-emerald-500">✓</span>
               ) : step.status === "running" ? (
                 <Spinner className="h-3 w-3" />
               ) : step.status === "failed" ? (
-                <span className="text-rose-300">!</span>
+                <span className="text-rose-500">!</span>
               ) : step.status === "needs_revision" ? (
-                <span className="text-amber-300">?</span>
+                <span className="text-amber-500">?</span>
               ) : (
-                <span className="text-slate-500">{step.stepIndex + 1}</span>
+                <span className="text-[var(--muted)]">{step.stepIndex + 1}</span>
               );
 
             return (
@@ -82,15 +96,14 @@ export function WorkflowStepTracker({
                 key={step.id}
                 type="button"
                 onClick={() => setExpandedStepId(isExpanded ? null : step.id)}
-                className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition ${
-                  isExpanded
-                    ? "border-teal-400/50 bg-teal-400/12 text-white"
-                    : step.status === "completed"
-                      ? "border-white/10 bg-white/[0.03] text-slate-200 hover:bg-white/[0.07]"
-                      : step.status === "running"
-                        ? "border-sky-400/40 bg-sky-400/10 text-sky-100"
-                        : "border-white/[0.05] bg-transparent text-slate-500 hover:text-slate-300"
-                }`}
+                className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition ${isExpanded
+                  ? "border-[#4f46e5] bg-[#4f46e5]/12 text-[var(--ink)]"
+                  : step.status === "completed"
+                    ? "border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[#4f46e5]/40"
+                    : step.status === "running"
+                      ? "border-[#4f46e5]/40 bg-[#4f46e5]/10 text-[var(--ink)]"
+                      : "border-transparent bg-transparent text-[var(--muted)] hover:text-[var(--ink)]"
+                  }`}
               >
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center text-[10px] font-bold">
                   {icon}
@@ -115,8 +128,8 @@ export function WorkflowStepTracker({
             <div key={`detail-${step.id}`} className="space-y-2.5 px-3.5 py-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <span className="font-semibold text-slate-100">{step.title}</span>
-                  {summary && <p className="mt-0.5 text-[11px] text-slate-400">{summary}</p>}
+                  <span className="font-semibold text-[var(--ink)]">{step.title}</span>
+                  {summary && <p className="mt-0.5 text-[11px] text-[var(--muted)]">{summary}</p>}
                 </div>
 
                 {step.status === "completed" && !busy && (
@@ -126,7 +139,7 @@ export function WorkflowStepTracker({
                       setRevisingStepId(isRevisingThis ? null : step.id);
                       setRevisionNote("");
                     }}
-                    className="rounded-lg border border-indigo-400/35 bg-indigo-400/12 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-400/25"
+                    className="rounded-full border border-[#4f46e5]/30 bg-[#4f46e5]/10 px-2.5 py-1 text-[11px] font-semibold text-[var(--violet)] transition hover:bg-[#4f46e5]/20"
                   >
                     {isRevisingThis ? "Cancel" : "↻ Revise this step"}
                   </button>
@@ -134,20 +147,20 @@ export function WorkflowStepTracker({
               </div>
 
               {text && (
-                <div className="max-h-40 overflow-y-auto rounded-xl border border-white/[0.07] bg-black/30 p-2.5 text-[11px] leading-relaxed whitespace-pre-wrap text-slate-300">
+                <div className="max-h-40 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] p-2.5 text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--ink)]">
                   {text}
                 </div>
               )}
 
               {regAssets.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[10px] uppercase tracking-wider text-slate-500">Saved Assets:</span>
+                  <span className="text-[10px] uppercase tracking-wider text-[var(--muted)]">Saved Assets:</span>
                   {regAssets.map((a) => (
                     <button
                       key={a.id}
                       type="button"
                       onClick={() => onInsertAssetHandle?.(a.handle)}
-                      className="inline-flex items-center gap-1 rounded-full border border-teal-400/30 bg-teal-400/10 px-2 py-0.5 text-[11px] font-medium text-teal-200 hover:bg-teal-300 hover:text-slate-950"
+                      className="inline-flex items-center gap-1 rounded-full border border-[#4f46e5]/30 bg-[#4f46e5]/10 px-2 py-0.5 text-[11px] font-semibold text-[var(--violet)] hover:bg-[var(--violet)] hover:text-white"
                     >
                       <span>@{a.handle}</span>
                       <span className="text-[9px] opacity-75">({a.assetType})</span>
@@ -157,7 +170,7 @@ export function WorkflowStepTracker({
               )}
 
               {isRevisingThis && (
-                <div className="flex flex-col gap-2 rounded-xl border border-indigo-400/30 bg-indigo-950/20 p-2.5 sm:flex-row">
+                <div className="flex flex-col gap-2 rounded-xl border border-[#4f46e5]/30 bg-[#4f46e5]/8 p-2.5 sm:flex-row">
                   <input
                     type="text"
                     value={revisionNote}
@@ -170,7 +183,7 @@ export function WorkflowStepTracker({
                       }
                     }}
                     placeholder="What should change in this step? (leave blank to regenerate variation)"
-                    className="flex-1 rounded-lg border border-white/12 bg-black/40 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 outline-none focus:border-indigo-400/60"
+                    className="flex-1 rounded-full border border-[var(--line)] bg-[var(--surface-strong)] px-3 py-1.5 text-xs text-[var(--ink)] placeholder:text-[var(--muted)] outline-none focus:border-[var(--violet)]"
                   />
                   <button
                     type="button"
@@ -178,7 +191,7 @@ export function WorkflowStepTracker({
                       onReviseStep(step, revisionNote);
                       setRevisingStepId(null);
                     }}
-                    className="shrink-0 rounded-lg bg-gradient-to-r from-indigo-300 to-teal-300 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:brightness-105"
+                    className="prism-create-btn shrink-0 rounded-full px-3 py-1.5 text-xs font-semibold hover:brightness-105"
                   >
                     Regenerate Step ↗
                   </button>
@@ -189,70 +202,71 @@ export function WorkflowStepTracker({
         })}
       </div>
 
-      {/* Structured Clarification Gate Card */}
+      {/* Structured Clarification Gate Card (OpenUI) */}
       {clarification && run.status === "clarifying" && (
-        <div className="rounded-2xl border border-amber-400/30 bg-amber-950/15 p-4 text-xs backdrop-blur-md">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-amber-200">{clarification.title} · Quick Clarification</span>
-            <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] text-amber-200">
-              Clarify Gate
-            </span>
-          </div>
-          <p className="mt-1 text-slate-300">{clarification.prompt}</p>
-
-          <div className="mt-3 space-y-3">
-            {clarification.questions.map((q) => (
-              <div key={q.key}>
-                <label className="mb-1 block text-[11px] font-medium text-slate-200">
-                  {q.label} {q.required && <span className="text-rose-400">*</span>}
-                </label>
-                {q.options && q.options.length > 0 && (
-                  <div className="mb-1.5 flex flex-wrap gap-1.5">
-                    {q.options.map((opt) => {
-                      const active = clarifyAnswers[q.key] === opt;
-                      return (
-                        <button
+        <OpenUIScope themeMode={themeMode}>
+          <Card variant="card" width="full">
+            <CardHeader
+              title={`${clarification.title} · Clarification`}
+              subtitle={clarification.prompt}
+              actions={[
+                <Tag key="openui" text="OpenUI" variant="warning" size="sm" />,
+              ]}
+            />
+            <div className="mt-3 space-y-4">
+              {clarification.questions.map((q) => (
+                <FormControl key={q.key}>
+                  <Label required={q.required}>{q.label}</Label>
+                  {q.options && q.options.length > 0 && (
+                    <RadioGroup
+                      variant="card"
+                      value={clarifyAnswers[q.key] ?? ""}
+                      disabled={!interactive || busy}
+                      onValueChange={(val) =>
+                        setClarifyAnswers((prev) => ({ ...prev, [q.key]: val }))
+                      }
+                    >
+                      {q.options.map((opt) => (
+                        <RadioItem
                           key={opt}
-                          type="button"
+                          value={opt}
+                          label={opt}
+                          description=""
                           disabled={!interactive || busy}
-                          onClick={() => setClarifyAnswers((prev) => ({ ...prev, [q.key]: opt }))}
-                          className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
-                            active
-                              ? "border-teal-300 bg-teal-300 text-slate-950"
-                              : "border-white/12 bg-white/[0.04] text-slate-200 hover:border-teal-400/40"
-                          }`}
-                        >
-                          {opt}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-                {q.type !== "select" && (
-                  <input
-                    type="text"
-                    disabled={!interactive || busy}
-                    value={clarifyAnswers[q.key] ?? ""}
-                    onChange={(e) => setClarifyAnswers((prev) => ({ ...prev, [q.key]: e.target.value }))}
-                    placeholder={q.placeholder || "Enter details…"}
-                    className="w-full rounded-xl border border-white/12 bg-black/45 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 outline-none focus:border-teal-400/60"
-                  />
-                )}
-              </div>
-            ))}
+                        />
+                      ))}
+                    </RadioGroup>
+                  )}
+                  {q.type !== "select" && (
+                    <Input
+                      disabled={!interactive || busy}
+                      value={clarifyAnswers[q.key] ?? ""}
+                      maxLength={2000}
+                      placeholder={q.placeholder || "Enter details…"}
+                      onChange={(e) =>
+                        setClarifyAnswers((prev) => ({
+                          ...prev,
+                          [q.key]: e.target.value,
+                        }))
+                      }
+                    />
+                  )}
+                </FormControl>
+              ))}
 
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={!interactive || busy}
-                onClick={() => onSubmitClarification(clarifyAnswers)}
-                className="rounded-xl bg-gradient-to-r from-teal-300 to-sky-300 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:brightness-105 disabled:opacity-40"
-              >
-                Continue Workflow →
-              </button>
+              <Buttons variant="horizontal">
+                <Button
+                  variant="primary"
+                  size="small"
+                  disabled={!interactive || busy}
+                  onClick={() => onSubmitClarification(clarifyAnswers)}
+                >
+                  Continue Workflow
+                </Button>
+              </Buttons>
             </div>
-          </div>
-        </div>
+          </Card>
+        </OpenUIScope>
       )}
     </div>
   );

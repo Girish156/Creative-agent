@@ -1,3 +1,4 @@
+import { getSessionFromCookies } from "@/lib/auth";
 import { createProjectAsset, listProjectAssets } from "@/lib/db-workflows";
 import type { ProjectAssetMetadata, ProjectAssetType } from "@/lib/templates-types";
 
@@ -21,6 +22,10 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
+  const session = await getSessionFromCookies();
+  if (!session) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
   const body = (await req.json()) as {
     projectId?: string;
     handle?: string;
@@ -49,6 +54,7 @@ export async function POST(req: Request) {
 
   const asset = await createProjectAsset({
     projectId,
+    userId: session.id,
     handle,
     assetType,
     storageUrl,
@@ -59,7 +65,7 @@ export async function POST(req: Request) {
 
   if (!asset) {
     return Response.json(
-      { error: "Could not save project asset. Ensure Supabase migrations are applied." },
+      { error: "Could not save project asset. Ensure supabase/schema.sql has been applied." },
       { status: 500 },
     );
   }

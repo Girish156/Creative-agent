@@ -1,3 +1,4 @@
+import { getSessionFromCookies } from "@/lib/auth";
 import { fal } from "@/lib/fal";
 import { persistMediaBufferToDb } from "@/lib/media-storage";
 import { createProjectAsset } from "@/lib/db-workflows";
@@ -10,6 +11,7 @@ export async function POST(req: Request) {
   if (!process.env.FAL_KEY?.trim()) {
     return Response.json({ error: "Server is missing FAL_KEY." }, { status: 500 });
   }
+  const session = await getSessionFromCookies();
   const form = await req.formData();
   const file = form.get("file");
   const rawProjectId = form.get("projectId");
@@ -37,6 +39,7 @@ export async function POST(req: Request) {
     const mediaType = isVideo ? "video" : "image";
     const stored = await persistMediaBufferToDb({
       projectId,
+      userId: session?.id ?? null,
       source: "upload",
       mediaType,
       mimeType: file.type,
@@ -50,6 +53,7 @@ export async function POST(req: Request) {
       const baseHandle = sanitizeAssetHandle(file.name.replace(/\.[^.]+$/, ""));
       asset = await createProjectAsset({
         projectId,
+        userId: session?.id ?? null,
         handle: baseHandle || (isVideo ? "UploadVideo" : "UploadImage"),
         assetType: isVideo ? "video" : "image",
         storageUrl: stored.dbUrl || falUrl,

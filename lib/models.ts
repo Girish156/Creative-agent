@@ -1,30 +1,31 @@
 export const IMAGE_MODELS = [
-  { id: "fal-ai/flux/schnell", label: "Fast · FLUX schnell", edit: "Nano Banana 2.1 Edit" },
-  { id: "fal-ai/flux/dev", label: "Balanced · FLUX dev", edit: "Nano Banana 2.1 Edit" },
-  { id: "google/nano-banana-2.1", label: "Best · Nano Banana 2.1", edit: "Nano Banana 2.1 Edit" },
-  { id: "openai/gpt-image-2", label: "Text & logos · GPT Image 2", edit: "GPT Image 2 Edit" },
+  { id: "fal-ai/flux/schnell", label: "Fast · FLUX.1 Schnell", edit: "Nano Banana 2 Edit" },
+  { id: "fal-ai/z-image/turbo", label: "Turbo · Z Image Turbo", edit: "Nano Banana 2 Edit" },
+  { id: "fal-ai/nano-banana", label: "Standard · Nano Banana", edit: "Nano Banana Edit" },
+  { id: "fal-ai/nano-banana-2", label: "Best · Nano Banana 2", edit: "Nano Banana 2 Edit" },
+  { id: "fal-ai/nano-banana-pro", label: "Pro · Nano Banana Pro", edit: "Nano Banana Pro Edit" },
 ] as const;
 
 export const VIDEO_MODELS = [
   {
-    id: "fal-ai/kling-video/v3/pro/text-to-video",
-    label: "Cinematic · Kling v3 Pro",
-    imageToVideo: "fal-ai/kling-video/v3/pro/image-to-video",
-  },
-  {
-    id: "fal-ai/veo3.1",
-    label: "Audio + Video · Veo 3.1",
-    imageToVideo: "fal-ai/kling-video/v3/standard/image-to-video",
+    id: "minimax/h3-max-turbo/text-to-video",
+    label: "Turbo · H3 Max Turbo",
+    imageToVideo: "minimax/h3-max-turbo/image-to-video",
   },
   {
     id: "minimax/h3-max/text-to-video",
-    label: "Smooth · MiniMax H3 Max",
+    label: "Smooth · H3 Max",
     imageToVideo: "minimax/h3-max/image-to-video",
   },
   {
-    id: "alibaba/wan-3.0/text-to-video",
-    label: "Fast · Wan 3.0",
-    imageToVideo: "alibaba/happy-wan/image-to-video",
+    id: "fal-ai/kling-video/v2.5-turbo/pro/text-to-video",
+    label: "Pro · Kling 2.5 Turbo Pro",
+    imageToVideo: "fal-ai/kling-video/v2.5-turbo/pro/image-to-video",
+  },
+  {
+    id: "fal-ai/kling-video/v3/pro/text-to-video",
+    label: "Cinematic · Kling 3 Pro",
+    imageToVideo: "fal-ai/kling-video/v3/pro/image-to-video",
   },
 ] as const;
 

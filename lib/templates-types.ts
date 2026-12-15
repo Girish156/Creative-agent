@@ -153,6 +153,13 @@ export type WorkflowStreamEvent =
   | { type: "step_completed"; runId: string; step: WorkflowStepRecord; newAssets?: ProjectAsset[] }
   | { type: "clarification_needed"; runId: string; step?: WorkflowStepRecord; clarification: ClarificationPayload }
   | { type: "snapshot"; snapshot: Snapshot }
+  | {
+      type: "credits_updated";
+      credits: number;
+      deducted: number;
+      modelName: string;
+      breakdown: string;
+    }
   | { type: "final_output"; runId: string; run: WorkflowRunRecord; steps: WorkflowStepRecord[]; assets: ProjectAsset[]; snapshot?: Snapshot }
   | { type: "error"; error: string };
 
@@ -163,7 +170,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Editorial Studio Portrait",
     category: "Portraits & Characters",
     description: "High-fashion magazine portrait with sculpted studio lighting, crisp skin texture, and shallow depth of field.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-editorial-portrait.jpg",
     tags: ["3:4", "Portrait", "Studio Light"],
     badge: "Portrait",
     gradient: "from-rose-950/90 via-pink-950/60 to-slate-950",
@@ -186,7 +193,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "3D Stylized Character",
     category: "Portraits & Characters",
     description: "Expressive 3D animated film character render with soft subsurface scattering and charming storytelling props.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-pixar-3d-character.jpg",
     tags: ["1:1", "3D Render", "Character"],
     badge: "3D Character",
     gradient: "from-indigo-950/90 via-sky-950/60 to-slate-950",
@@ -208,7 +215,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Luxury Stone Product Shot",
     category: "Product & E-Commerce",
     description: "Commercial hero product photograph staged on natural stone with water droplets and crisp studio reflections.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-luxury-stone-product.jpg",
     tags: ["1:1", "Commercial", "Product"],
     badge: "Product Photo",
     gradient: "from-cyan-950/90 via-indigo-950/60 to-slate-950",
@@ -230,7 +237,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Dynamic Floating Product",
     category: "Product & E-Commerce",
     description: "High-energy suspended product shot with dramatic rim lighting, atmospheric mist, and droplet accents.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-sneaker-floating-ad.jpg",
     tags: ["3:4", "Hero Shot", "Rim Light"],
     badge: "Studio Hero",
     gradient: "from-teal-950/90 via-cyan-950/70 to-slate-950",
@@ -253,7 +260,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Modern Vector Brand Logo",
     category: "Logos & Posters",
     description: "Clean scalable flat vector logo and brand mark with balanced geometry and crisp rendered typography.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-minimal-brand-logo.jpg",
     tags: ["1:1", "Vector", "Typography"],
     badge: "Logo Design",
     gradient: "from-emerald-950/90 via-teal-950/60 to-slate-950",
@@ -277,7 +284,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Bold Promotional Poster",
     category: "Logos & Posters",
     description: "Eye-catching graphic design poster with bold headline typography, vibrant color contrast, and clean layout.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-promo-poster-typography.jpg",
     tags: ["3:4", "Poster", "Typography"],
     badge: "Poster Art",
     gradient: "from-rose-950/90 via-fuchsia-950/60 to-slate-950",
@@ -299,7 +306,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Hand-Painted Anime Scene",
     category: "Anime & 3D Art",
     description: "Luminous hand-painted anime illustration with volumetric sunbeams and lush environmental detail.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-handpainted-anime-art.jpg",
     tags: ["16:9", "Anime", "Illustration"],
     badge: "Anime Art",
     gradient: "from-fuchsia-950/90 via-violet-950/70 to-slate-950",
@@ -320,7 +327,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Isometric 3D Diorama",
     category: "Anime & 3D Art",
     description: "Tactile miniature isometric 3D cutaway scene with matte clay, brushed glass, and soft ambient occlusion.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-isometric-3d-diorama.jpg",
     tags: ["1:1", "Isometric", "3D Diorama"],
     badge: "Isometric 3D",
     gradient: "from-sky-950/90 via-teal-950/60 to-slate-950",
@@ -342,7 +349,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Atmospheric Cabin & Landscape",
     category: "Scenes & Worlds",
     description: "Widescreen cinematic environment photograph with dramatic twilight color grading and rich atmospheric mist.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-cinematic-landscape.jpg",
     tags: ["16:9", "Landscape", "35mm Photo"],
     badge: "Environment",
     gradient: "from-sky-950/90 via-slate-900 to-indigo-950",
@@ -363,7 +370,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Neon Rainy Street Photography",
     category: "Scenes & Worlds",
     description: "Moody urban night scene with glowing neon signage, wet asphalt reflections, and 35mm film grain.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-neon-cyberpunk-street.jpg",
     tags: ["16:9", "Night", "Cyberpunk"],
     badge: "Urban Night",
     gradient: "from-fuchsia-950/90 via-cyan-950/50 to-slate-950",
@@ -384,7 +391,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Surreal Cover Artwork",
     category: "Logos & Posters",
     description: "Dreamy high-concept album, book, or playlist cover image with striking minimalist symbolism.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-album-cover-surreal.jpg",
     tags: ["1:1", "Cover Art", "Surreal"],
     badge: "Cover Art",
     gradient: "from-violet-950/90 via-indigo-950/60 to-slate-950",
@@ -406,7 +413,7 @@ export const BUILTIN_IMAGE_TEMPLATES: AgentTemplate[] = [
     title: "Golden Hour Photo Restyle",
     category: "Photo Restyle",
     description: "Keep your uploaded or @mentioned subject intact while transforming its background, lighting, and atmosphere.",
-    previewUrl: null,
+    previewUrl: "/templates/tpl-environment-restyle.jpg",
     tags: ["Continuity", "Relight", "@Asset"],
     badge: "Restyle",
     gradient: "from-emerald-950/90 via-cyan-950/50 to-slate-950",

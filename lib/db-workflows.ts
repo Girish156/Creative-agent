@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isMissingUserIdColumnError, recordUserOwnedChatId } from "@/lib/auth";
 import { getSupabaseServerClient } from "@/lib/supabase";
 import {
   BUILTIN_IMAGE_TEMPLATES,
@@ -69,6 +70,10 @@ type WorkflowStepRow = {
   updated_at: string;
 };
 
+const BUILTIN_PREVIEW_BY_SLUG = new Map(
+  BUILTIN_IMAGE_TEMPLATES.filter((t) => Boolean(t.previewUrl)).map((t) => [t.slug, t.previewUrl]),
+);
+
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -80,7 +85,7 @@ function mapTemplateRow(row: AgentTemplateRow): AgentTemplate {
     title: row.title,
     category: row.category,
     description: row.description || "",
-    previewUrl: row.preview_url,
+    previewUrl: row.preview_url || BUILTIN_PREVIEW_BY_SLUG.get(row.slug) || null,
     tags: Array.isArray(row.tags) ? row.tags : [],
     badge: row.badge || "Image",
     gradient: row.gradient || "from-indigo-950/90 via-sky-950/60 to-slate-950",
@@ -127,20 +132,59 @@ export async function ensureChatExists(
   supabase: SupabaseClient | null,
   projectId: string,
   titleHint?: string,
+  userId?: string | null,
 ) {
   if (!supabase || !projectId.trim()) return;
   try {
-    const { data: existing } = await supabase
+    const { data: existing, error: selectErr } = await supabase
       .from("chats")
-      .select("id")
+      .select("id, user_id")
       .eq("id", projectId)
       .maybeSingle();
 
+    if (!selectErr && existing) {
+      if (userId && !(existing as { user_id?: string | null }).user_id) {
+        await supabase.from("chats").update({ user_id: userId }).eq("id", projectId).is("user_id", null);
+      }
+      if (userId && (!(existing as { user_id?: string | null }).user_id || (existing as { user_id?: string | null }).user_id === userId)) {
+        await recordUserOwnedChatId(userId, projectId);
+      }
+      return;
+    }
+
+    if (selectErr && isMissingUserIdColumnError(selectErr)) {
+      const { data: existingNoCol } = await supabase
+        .from("chats")
+        .select("id")
+        .eq("id", projectId)
+        .maybeSingle();
+      if (!existingNoCol) {
+        await supabase.from("chats").insert({
+          id: projectId,
+          title: titleHint?.trim() || "Untitled creation",
+        });
+      }
+      if (userId && !existingNoCol) {
+        await recordUserOwnedChatId(userId, projectId);
+      }
+      return;
+    }
+
     if (!existing) {
-      await supabase.from("chats").insert({
+      const { error: insertErr } = await supabase.from("chats").insert({
         id: projectId,
+        user_id: userId ?? null,
         title: titleHint?.trim() || "Untitled creation",
       });
+      if (insertErr && isMissingUserIdColumnError(insertErr)) {
+        await supabase.from("chats").insert({
+          id: projectId,
+          title: titleHint?.trim() || "Untitled creation",
+        });
+      }
+      if (userId) {
+        await recordUserOwnedChatId(userId, projectId);
+      }
     }
   } catch {
     // Non-fatal if DB unreachable or table missing
@@ -234,6 +278,7 @@ export async function resolveUniqueHandle(
 
 export async function createProjectAsset(input: {
   projectId: string;
+  userId?: string | null;
   handle: string;
   assetType: ProjectAssetType;
   storageUrl: string;
@@ -244,13 +289,14 @@ export async function createProjectAsset(input: {
   const supabase = getSupabaseServerClient();
   if (!supabase) return null;
 
-  await ensureChatExists(supabase, input.projectId, input.titleHint);
+  await ensureChatExists(supabase, input.projectId, input.titleHint, input.userId);
   const handle = await resolveUniqueHandle(supabase, input.projectId, input.handle);
 
   const { data, error } = await supabase
     .from("project_assets")
     .insert({
       project_id: input.projectId,
+      user_id: input.userId ?? null,
       handle,
       asset_type: input.assetType,
       storage_url: input.storageUrl,
@@ -266,6 +312,7 @@ export async function createProjectAsset(input: {
 
 export async function createWorkflowRunWithSteps(input: {
   projectId: string;
+  userId?: string | null;
   turnKey: string;
   template: AgentTemplate | null;
   status: WorkflowRunStatus;
@@ -279,7 +326,12 @@ export async function createWorkflowRunWithSteps(input: {
 
   if (supabase) {
     try {
-      await ensureChatExists(supabase, input.projectId, String(input.resolvedInputs.message || "Workflow"));
+      await ensureChatExists(
+        supabase,
+        input.projectId,
+        String(input.resolvedInputs.message || "Workflow"),
+        input.userId,
+      );
 
       if (dbTemplateId) {
         const { data: tpl } = await supabase
@@ -294,6 +346,7 @@ export async function createWorkflowRunWithSteps(input: {
         .from("agent_workflow_runs")
         .insert({
           project_id: input.projectId,
+          user_id: input.userId ?? null,
           turn_key: input.turnKey,
           template_id: dbTemplateId,
           status: input.status,
@@ -446,6 +499,8 @@ export async function updateWorkflowStepState(
 export async function loadWorkflowRunByStepOrId(params: {
   runId?: string;
   stepId?: string;
+  projectId?: string;
+  turnKey?: string;
 }): Promise<WorkflowRunRecord | null> {
   const supabase = getSupabaseServerClient();
   if (!supabase) return null;
@@ -459,6 +514,18 @@ export async function loadWorkflowRunByStepOrId(params: {
         .eq("id", params.stepId)
         .maybeSingle();
       targetRunId = (stepRow as { run_id?: string } | null)?.run_id;
+    }
+    if (!targetRunId && params.turnKey) {
+      let query = supabase
+        .from("agent_workflow_runs")
+        .select("id")
+        .eq("turn_key", params.turnKey);
+      if (params.projectId) query = query.eq("project_id", params.projectId);
+      const { data: runByTurn } = await query
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      targetRunId = (runByTurn as { id?: string } | null)?.id;
     }
     if (!targetRunId) return null;
 

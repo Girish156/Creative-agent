@@ -1,5 +1,7 @@
 import type { AgentInputContent, AgentResponseView } from "@fal-ai/client";
 import { fal, toSnapshot, type Snapshot } from "@/lib/fal";
+import { deductUserCredits } from "@/lib/auth";
+import { computeActualGenerationCredits, type GeneratedMediaSpec } from "@/lib/pricing";
 import {
   DEFAULT_MODEL,
   IMAGE_MODELS,
@@ -55,6 +57,8 @@ export type OrchestrateRequest = {
   imageUrl?: string;
   model?: string;
   videoModel?: string;
+  userId?: string;
+  userEmail?: string;
 };
 
 function defaultStepDefs(template: AgentTemplate | null): WorkflowStepDef[] {
@@ -193,15 +197,21 @@ function buildAgentContent(params: {
 
 export async function registerGeneratedArtifactsAsAssets(params: {
   projectId: string;
+  userId?: string | null;
   turnKey?: string | null;
   sourceStepId: string | null;
   artifacts: Snapshot["artifacts"];
   promptText: string;
   templateSlug?: string | null;
   titleHint?: string;
-}): Promise<{ assets: ProjectAsset[]; persistedArtifacts: Snapshot["artifacts"] }> {
+}): Promise<{
+  assets: ProjectAsset[];
+  persistedArtifacts: Snapshot["artifacts"];
+  mediaSpecs: GeneratedMediaSpec[];
+}> {
   const created: ProjectAsset[] = [];
   const persistedArtifacts: Snapshot["artifacts"] = [];
+  const mediaSpecs: GeneratedMediaSpec[] = [];
   let seq = 1;
 
   for (const art of params.artifacts) {
@@ -229,6 +239,7 @@ export async function registerGeneratedArtifactsAsAssets(params: {
       const stored = await persistRemoteMediaUrlToDb({
         url: file.url,
         projectId: params.projectId,
+        userId: params.userId,
         turnKey: params.turnKey ?? null,
         source: "generated",
         mediaType,
@@ -236,11 +247,19 @@ export async function registerGeneratedArtifactsAsAssets(params: {
         fileName: `${basePrefix}${seq}`,
       });
 
+      mediaSpecs.push({
+        mediaType,
+        width: stored.width ?? art.width,
+        height: stored.height ?? art.height,
+        durationSeconds: stored.durationSeconds ?? art.durationSeconds,
+      });
+
       const resolvedUrl = stored.dbUrl || file.url;
       nextFiles.push({ url: resolvedUrl, mime: file.mime });
 
       const asset = await createProjectAsset({
         projectId: params.projectId,
+        userId: params.userId,
         handle: `${basePrefix}${seq}`,
         assetType,
         storageUrl: resolvedUrl,
@@ -265,7 +284,243 @@ export async function registerGeneratedArtifactsAsAssets(params: {
     });
   }
 
-  return { assets: created, persistedArtifacts };
+  return { assets: created, persistedArtifacts, mediaSpecs };
+}
+
+const settledResponseIds = new Set<string>();
+
+export async function settleGeneratedCredits(params: {
+  userId?: string;
+  userEmail?: string;
+  snapshot: Snapshot;
+  mediaSpecs: GeneratedMediaSpec[];
+  requestedImageModel?: string;
+  requestedVideoModel?: string;
+  prompt?: string;
+  send: (event: WorkflowStreamEvent) => void;
+}) {
+  if (!params.userId || params.mediaSpecs.length === 0) return;
+  if (params.snapshot.id && settledResponseIds.has(params.snapshot.id)) return;
+  if (params.snapshot.id) {
+    settledResponseIds.add(params.snapshot.id);
+    if (settledResponseIds.size > 500) {
+      const oldest = settledResponseIds.values().next().value;
+      if (oldest) settledResponseIds.delete(oldest);
+    }
+  }
+
+  const operationNames = params.snapshot.operations
+    .filter((o) => o.status === "completed" || Boolean(o.name))
+    .map((o) => o.name);
+
+  const charge = computeActualGenerationCredits({
+    artifacts: params.mediaSpecs,
+    operationNames,
+    requestedImageModel: params.requestedImageModel,
+    requestedVideoModel: params.requestedVideoModel,
+    prompt: params.prompt,
+  });
+
+  if (charge.credits <= 0) return;
+
+  const res = await deductUserCredits({
+    userId: params.userId,
+    email: params.userEmail,
+    amount: charge.credits,
+    modelName: charge.rate.name,
+    detail: charge.breakdown,
+  });
+
+  params.send({
+    type: "credits_updated",
+    credits: res.balance,
+    deducted: res.deducted,
+    modelName: charge.rate.name,
+    breakdown: charge.breakdown,
+  });
+}
+
+export async function advanceWorkflowProgress(params: {
+  run: WorkflowRunRecord;
+  snapshot: Snapshot;
+  model?: string;
+  state: { planCompleted: boolean; generateStarted: boolean };
+  send: (event: WorkflowStreamEvent) => void;
+}): Promise<WorkflowRunRecord> {
+  let run = params.run;
+  const planStep = run.steps.find((s) => s.stepKey === "plan") ?? run.steps[1];
+  const generateStep = run.steps.find((s) => s.stepKey === "generate") ?? run.steps[2];
+
+  if (!params.state.planCompleted && (params.snapshot.operations.length > 0 || params.snapshot.artifacts.length > 0)) {
+    params.state.planCompleted = true;
+    if (planStep && planStep.status !== "completed") {
+      const completedPlan = await updateWorkflowStepState(run, planStep.id, {
+        status: "completed",
+        outputPayload: {
+          summary: "Visual direction & prompt prepared",
+          text: params.snapshot.text || "Prepared visual direction and started media generation.",
+        },
+      });
+      if (completedPlan) params.send({ type: "step_completed", runId: run.id, step: completedPlan });
+    }
+    if (generateStep && !params.state.generateStarted) {
+      params.state.generateStarted = true;
+      run = await updateWorkflowRunStatus(run, { currentStepIndex: generateStep.stepIndex });
+      const startedGen = await updateWorkflowStepState(run, generateStep.id, {
+        status: "running",
+        inputPayload: { ...(generateStep.inputPayload ?? {}), model: params.model },
+      });
+      if (startedGen) params.send({ type: "step_started", runId: run.id, step: startedGen });
+    }
+  }
+  return run;
+}
+
+export async function finalizeWorkflowStream(params: {
+  run: WorkflowRunRecord;
+  lastSnap: Snapshot | undefined;
+  lastPhase?: string;
+  projectId: string;
+  turnKey: string;
+  promptText: string;
+  templateSlug?: string | null;
+  requestedImageModel?: string;
+  requestedVideoModel?: string;
+  userId?: string;
+  userEmail?: string;
+  progressState: { planCompleted: boolean; generateStarted: boolean };
+  send: (event: WorkflowStreamEvent) => void;
+}): Promise<Snapshot | undefined> {
+  let run = params.run;
+  let lastSnap = params.lastSnap;
+  const planStep = run.steps.find((s) => s.stepKey === "plan") ?? run.steps[1];
+  const generateStep = run.steps.find((s) => s.stepKey === "generate") ?? run.steps[2];
+  const assembleStep = run.steps.find((s) => s.stepKey === "assemble") ?? run.steps[3];
+
+  if (params.lastPhase === "waiting_for_input") {
+    run = await updateWorkflowRunStatus(run, { status: "clarifying" });
+    params.send({ type: "workflow_run", run });
+    return lastSnap;
+  }
+
+  if (!lastSnap || ["failed", "cancelled", "incomplete"].includes(lastSnap.status)) {
+    run = await updateWorkflowRunStatus(run, { status: "failed" });
+    const failingStep = params.progressState.generateStarted ? generateStep : planStep;
+    if (failingStep) {
+      await updateWorkflowStepState(run, failingStep.id, {
+        status: "failed",
+        outputPayload: { summary: lastSnap?.error?.message || "Generation did not complete" },
+      });
+    }
+    params.send({ type: "workflow_run", run });
+    return lastSnap;
+  }
+
+  if (!params.progressState.planCompleted && planStep && planStep.status !== "completed") {
+    params.progressState.planCompleted = true;
+    const completedPlan = await updateWorkflowStepState(run, planStep.id, {
+      status: "completed",
+      outputPayload: {
+        summary: "Direction completed",
+        text: lastSnap.text || "Direction completed.",
+      },
+    });
+    if (completedPlan) params.send({ type: "step_completed", runId: run.id, step: completedPlan });
+  }
+
+  let newAssets: ProjectAsset[] = [];
+  if (generateStep) {
+    if (!params.progressState.generateStarted) {
+      params.progressState.generateStarted = true;
+      const startedGen = await updateWorkflowStepState(run, generateStep.id, { status: "running" });
+      if (startedGen) params.send({ type: "step_started", runId: run.id, step: startedGen });
+    }
+
+    if (lastSnap.artifacts.length > 0) {
+      const reg = await registerGeneratedArtifactsAsAssets({
+        projectId: params.projectId,
+        userId: params.userId,
+        turnKey: params.turnKey,
+        sourceStepId: generateStep.id,
+        artifacts: lastSnap.artifacts,
+        promptText: params.promptText,
+        templateSlug: params.templateSlug,
+        titleHint: params.promptText,
+      });
+      newAssets = reg.assets;
+      lastSnap = { ...lastSnap, artifacts: reg.persistedArtifacts };
+      params.send({ type: "snapshot", snapshot: lastSnap });
+
+      await settleGeneratedCredits({
+        userId: params.userId,
+        userEmail: params.userEmail,
+        snapshot: lastSnap,
+        mediaSpecs: reg.mediaSpecs,
+        requestedImageModel: params.requestedImageModel,
+        requestedVideoModel: params.requestedVideoModel,
+        prompt: params.promptText,
+        send: params.send,
+      });
+    }
+
+    const completedGen = await updateWorkflowStepState(run, generateStep.id, {
+      status: "completed",
+      outputPayload: {
+        summary:
+          newAssets.length > 0
+            ? `Generated ${newAssets.length} reusable asset${newAssets.length === 1 ? "" : "s"} (${newAssets.map((a) => `@${a.handle}`).join(", ")})`
+            : "Generation step completed",
+        text: lastSnap.text,
+        artifacts: lastSnap.artifacts,
+        registeredAssets: newAssets.map((a) => ({
+          id: a.id,
+          handle: a.handle,
+          assetType: a.assetType,
+          storageUrl: a.storageUrl,
+        })),
+      },
+    });
+    if (completedGen) {
+      params.send({ type: "step_completed", runId: run.id, step: completedGen, newAssets });
+    }
+  }
+
+  if (assembleStep) {
+    run = await updateWorkflowRunStatus(run, { currentStepIndex: assembleStep.stepIndex });
+    const startedAsm = await updateWorkflowStepState(run, assembleStep.id, { status: "running" });
+    if (startedAsm) params.send({ type: "step_started", runId: run.id, step: startedAsm });
+
+    const completedAsm = await updateWorkflowStepState(run, assembleStep.id, {
+      status: "completed",
+      outputPayload: {
+        summary:
+          newAssets.length > 0
+            ? `Ready: ${newAssets.map((a) => `@${a.handle}`).join(", ")} saved to Project Assets`
+            : "Workflow finished",
+        text: lastSnap.text,
+        artifacts: lastSnap.artifacts,
+        registeredAssets: newAssets.map((a) => ({
+          id: a.id,
+          handle: a.handle,
+          assetType: a.assetType,
+          storageUrl: a.storageUrl,
+        })),
+      },
+    });
+    if (completedAsm) params.send({ type: "step_completed", runId: run.id, step: completedAsm });
+  }
+
+  run = await updateWorkflowRunStatus(run, { status: "completed" });
+  const latestAssets = await listProjectAssets(params.projectId);
+  params.send({
+    type: "final_output",
+    runId: run.id,
+    run,
+    steps: run.steps,
+    assets: latestAssets,
+    snapshot: lastSnap,
+  });
+  return lastSnap;
 }
 
 export async function runOrchestratedWorkflow(
@@ -315,6 +570,8 @@ export async function runOrchestratedWorkflow(
       model,
       videoModel,
       conversationId: body.conversationId,
+      userId: body.userId,
+      userEmail: body.userEmail,
       signal,
       send,
     });
@@ -345,6 +602,7 @@ export async function runOrchestratedWorkflow(
           : "RefImage";
       const createdUploadAsset = await createProjectAsset({
         projectId,
+        userId: body.userId,
         handle: baseName,
         assetType: attachment.kind === "video" ? "video" : "image",
         storageUrl: attachment.url,
@@ -391,6 +649,7 @@ export async function runOrchestratedWorkflow(
       loaded ??
       (await createWorkflowRunWithSteps({
         projectId,
+        userId: body.userId,
         turnKey,
         template,
         status: "running",
@@ -400,6 +659,7 @@ export async function runOrchestratedWorkflow(
   } else {
     run = await createWorkflowRunWithSteps({
       projectId,
+      userId: body.userId,
       turnKey,
       template,
       status: "running",
@@ -432,8 +692,6 @@ export async function runOrchestratedWorkflow(
   }
 
   const planStep = run.steps.find((s) => s.stepKey === "plan") ?? run.steps[1];
-  const generateStep = run.steps.find((s) => s.stepKey === "generate") ?? run.steps[2];
-  const assembleStep = run.steps.find((s) => s.stepKey === "assemble") ?? run.steps[3];
 
   if (planStep) {
     run = await updateWorkflowRunStatus(run, { currentStepIndex: planStep.stepIndex });
@@ -465,8 +723,6 @@ export async function runOrchestratedWorkflow(
 
   let lastView: AgentResponseView | undefined;
   let lastSnap: Snapshot | undefined;
-  let planCompleted = false;
-  let generateStarted = false;
 
   const source = fal.agent.stream(
     {
@@ -482,144 +738,36 @@ export async function runOrchestratedWorkflow(
     { signal },
   );
 
+  const progressState = { planCompleted: false, generateStarted: false };
+
   for await (const view of source) {
     lastView = view;
     lastSnap = toSnapshot(view);
     send({ type: "snapshot", snapshot: lastSnap });
 
-    if (!planCompleted && (lastSnap.operations.length > 0 || lastSnap.artifacts.length > 0)) {
-      planCompleted = true;
-      if (planStep) {
-        const completedPlan = await updateWorkflowStepState(run, planStep.id, {
-          status: "completed",
-          outputPayload: {
-            summary: "Visual direction & prompt prepared",
-            text: lastSnap.text || "Prepared visual direction and started image generation.",
-          },
-        });
-        if (completedPlan) send({ type: "step_completed", runId: run.id, step: completedPlan });
-      }
-      if (generateStep && !generateStarted) {
-        generateStarted = true;
-        run = await updateWorkflowRunStatus(run, { currentStepIndex: generateStep.stepIndex });
-        const startedGen = await updateWorkflowStepState(run, generateStep.id, {
-          status: "running",
-          inputPayload: { model },
-        });
-        if (startedGen) send({ type: "step_started", runId: run.id, step: startedGen });
-      }
-    }
-  }
-
-  if (lastView?.fal.phase === "waiting_for_input") {
-    run = await updateWorkflowRunStatus(run, { status: "clarifying" });
-    send({ type: "workflow_run", run });
-    return;
-  }
-
-  if (!lastSnap || ["failed", "cancelled", "incomplete"].includes(lastSnap.status)) {
-    run = await updateWorkflowRunStatus(run, { status: "failed" });
-    const failingStep = generateStarted ? generateStep : planStep;
-    if (failingStep) {
-      await updateWorkflowStepState(run, failingStep.id, {
-        status: "failed",
-        outputPayload: { summary: lastSnap?.error?.message || "Generation did not complete" },
-      });
-    }
-    send({ type: "workflow_run", run });
-    return;
-  }
-
-  if (!planCompleted && planStep) {
-    planCompleted = true;
-    const completedPlan = await updateWorkflowStepState(run, planStep.id, {
-      status: "completed",
-      outputPayload: {
-        summary: "Direction completed",
-        text: lastSnap.text || "Direction completed.",
-      },
+    run = await advanceWorkflowProgress({
+      run,
+      snapshot: lastSnap,
+      model,
+      state: progressState,
+      send,
     });
-    if (completedPlan) send({ type: "step_completed", runId: run.id, step: completedPlan });
   }
 
-  let newAssets: ProjectAsset[] = [];
-  if (generateStep) {
-    if (!generateStarted) {
-      const startedGen = await updateWorkflowStepState(run, generateStep.id, { status: "running" });
-      if (startedGen) send({ type: "step_started", runId: run.id, step: startedGen });
-    }
-
-    if (lastSnap.artifacts.length > 0) {
-      const reg = await registerGeneratedArtifactsAsAssets({
-        projectId,
-        turnKey,
-        sourceStepId: generateStep.id,
-        artifacts: lastSnap.artifacts,
-        promptText: hydratedMessage,
-        templateSlug: template?.slug,
-        titleHint: hydratedMessage,
-      });
-      newAssets = reg.assets;
-      lastSnap = { ...lastSnap, artifacts: reg.persistedArtifacts };
-      send({ type: "snapshot", snapshot: lastSnap });
-    }
-
-    const completedGen = await updateWorkflowStepState(run, generateStep.id, {
-      status: "completed",
-      outputPayload: {
-        summary:
-          newAssets.length > 0
-            ? `Generated ${newAssets.length} reusable asset${newAssets.length === 1 ? "" : "s"} (${newAssets.map((a) => `@${a.handle}`).join(", ")})`
-            : "Generation step completed",
-        text: lastSnap.text,
-        artifacts: lastSnap.artifacts,
-        registeredAssets: newAssets.map((a) => ({
-          id: a.id,
-          handle: a.handle,
-          assetType: a.assetType,
-          storageUrl: a.storageUrl,
-        })),
-      },
-    });
-    if (completedGen) {
-      send({ type: "step_completed", runId: run.id, step: completedGen, newAssets });
-    }
-  }
-
-  if (assembleStep) {
-    run = await updateWorkflowRunStatus(run, { currentStepIndex: assembleStep.stepIndex });
-    const startedAsm = await updateWorkflowStepState(run, assembleStep.id, { status: "running" });
-    if (startedAsm) send({ type: "step_started", runId: run.id, step: startedAsm });
-
-    const completedAsm = await updateWorkflowStepState(run, assembleStep.id, {
-      status: "completed",
-      outputPayload: {
-        summary:
-          newAssets.length > 0
-            ? `Ready: ${newAssets.map((a) => `@${a.handle}`).join(", ")} saved to Project Assets`
-            : "Workflow finished",
-        text: lastSnap.text,
-        artifacts: lastSnap.artifacts,
-        registeredAssets: newAssets.map((a) => ({
-          id: a.id,
-          handle: a.handle,
-          assetType: a.assetType,
-          storageUrl: a.storageUrl,
-        })),
-      },
-    });
-    if (completedAsm) send({ type: "step_completed", runId: run.id, step: completedAsm });
-  }
-
-  run = await updateWorkflowRunStatus(run, { status: "completed" });
-  const latestAssets = await listProjectAssets(projectId);
-  send({
-    type: "final_output",
-    runId: run.id,
+  await finalizeWorkflowStream({
     run,
-    steps: run.steps,
-    assets: latestAssets,
-    snapshot: lastSnap,
+    lastSnap,
+    lastPhase: lastView?.fal.phase,
+    projectId,
+    turnKey,
+    promptText: hydratedMessage,
+    templateSlug: template?.slug,
+    requestedImageModel: model,
+    requestedVideoModel: videoModel,
+    userId: body.userId,
+    userEmail: body.userEmail,
+    progressState,
+    send,
   });
 }
 
@@ -631,6 +779,8 @@ async function executePartialRevision(params: {
   model?: string;
   videoModel?: string;
   conversationId?: string;
+  userId?: string;
+  userEmail?: string;
   signal: AbortSignal;
   send: (event: WorkflowStreamEvent) => void;
 }) {
@@ -753,6 +903,7 @@ async function executePartialRevision(params: {
   if (lastSnap.artifacts.length > 0) {
     const reg = await registerGeneratedArtifactsAsAssets({
       projectId: updatedRun.projectId,
+      userId: params.userId,
       turnKey: updatedRun.turnKey,
       sourceStepId: targetStep.id,
       artifacts: lastSnap.artifacts,
@@ -762,6 +913,17 @@ async function executePartialRevision(params: {
     newAssets = reg.assets;
     lastSnap = { ...lastSnap, artifacts: reg.persistedArtifacts };
     params.send({ type: "snapshot", snapshot: lastSnap });
+
+    await settleGeneratedCredits({
+      userId: params.userId,
+      userEmail: params.userEmail,
+      snapshot: lastSnap,
+      mediaSpecs: reg.mediaSpecs,
+      requestedImageModel: params.model,
+      requestedVideoModel: params.videoModel,
+      prompt: revisionPrompt,
+      send: params.send,
+    });
   }
 
   const completedTarget = await updateWorkflowStepState(updatedRun, targetStep.id, {

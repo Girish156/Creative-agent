@@ -16,8 +16,6 @@ import {
   RadioGroup,
   RadioItem,
   Tag,
-  ThemeProvider,
-  createTheme,
 } from "@openuidev/react-ui";
 import type { Snapshot } from "@/lib/fal";
 import {
@@ -37,12 +35,27 @@ import {
   type WorkflowStreamEvent,
 } from "@/lib/templates-types";
 import { RenderTemplateIcon, SparklesIcon, Spinner } from "@/app/components/TemplateIcons";
+import { Tilt3DPanel, Tilt3DPresetCard } from "@/app/components/Tilt3DCard";
 import { TemplateLibraryModal } from "@/app/components/TemplateLibraryModal";
 import { TemplateVariablesBar } from "@/app/components/TemplateVariablesBar";
 import { MentionAutocomplete } from "@/app/components/MentionAutocomplete";
 import { ProjectAssetsDrawer } from "@/app/components/ProjectAssetsDrawer";
 import { WorkflowStepTracker } from "@/app/components/WorkflowStepTracker";
+import { AuthModal } from "@/app/components/AuthModal";
+import { BuyCreditsModal, CreditGemIcon } from "@/app/components/BuyCreditsModal";
 import {
+  OpenUIAgentMessage,
+  OpenUICallout,
+  OpenUIScope,
+} from "@/app/components/OpenUITheme";
+import type { AuthUser } from "@/lib/auth";
+import {
+  estimateGenerationCredits,
+  formatCredits,
+  resolveModelCreditRate,
+} from "@/lib/pricing";
+import {
+  clearRecentsState,
   getRecentsServerSnapshot,
   getRecentsSnapshot,
   getActiveChatIdServerSnapshot,
@@ -65,25 +78,35 @@ type Turn = StoredTurn;
 type RemoteConversation = { id: string; conversationId: string; title: string };
 type AgentBody =
   | {
-      kind: "message";
-      projectId: string;
-      turnKey: string;
-      message: string;
-      prompt: string;
-      conversationId?: string;
-      templateId?: string | null;
-      templateVariables?: Record<string, string>;
-      mentionedAssetIds?: string[];
-      reviseStepId?: string;
-      existingRunId?: string;
-      clarificationAnswers?: Record<string, string>;
-      imageUrl?: string;
-      attachment?: AttachmentItem;
-      model?: string;
-      videoModel?: string;
-    }
-  | { kind: "answer"; responseId: string; inputRequestId: string; answer: AgentAnswer; projectId?: string; turnKey?: string }
-  | { kind: "resume"; responseId: string; projectId?: string; turnKey?: string };
+    kind: "message";
+    projectId: string;
+    turnKey: string;
+    message: string;
+    prompt: string;
+    conversationId?: string;
+    templateId?: string | null;
+    templateVariables?: Record<string, string>;
+    mentionedAssetIds?: string[];
+    reviseStepId?: string;
+    existingRunId?: string;
+    clarificationAnswers?: Record<string, string>;
+    imageUrl?: string;
+    attachment?: AttachmentItem;
+    model?: string;
+    videoModel?: string;
+  }
+  | {
+    kind: "answer";
+    responseId: string;
+    inputRequestId: string;
+    answer: AgentAnswer;
+    projectId?: string;
+    turnKey?: string;
+    runId?: string;
+    model?: string;
+    videoModel?: string;
+  }
+  | { kind: "resume"; responseId: string; projectId?: string; turnKey?: string; runId?: string; model?: string; videoModel?: string };
 
 const isStopped = (s?: Snapshot) => !!s && (s.phase === "finished" || s.phase === "waiting_for_input");
 
@@ -93,17 +116,12 @@ const PROMPT_HINTS = [
   "Paste a reference URL or type @ to reuse saved characters and products across images…",
 ] as const;
 
-const openuiAtelierTheme = createTheme({
-  background: "rgba(11, 14, 24, 0.92)",
-  foreground: "rgba(18, 22, 36, 0.95)",
-  interactiveAccentDefault: "#2dd4bf",
-  interactiveAccentHover: "#5eead4",
-  interactiveAccentPressed: "#14b8a6",
-  borderDefault: "rgba(255, 255, 255, 0.1)",
-  borderInteractive: "rgba(255, 255, 255, 0.16)",
-  borderInteractiveEmphasis: "rgba(45, 212, 191, 0.5)",
-  textAccentPrimary: "#042f2e",
-});
+const PRESET_HUES = [
+  "linear-gradient(145deg, rgba(79, 70, 229, 0.14), rgba(148, 163, 184, 0.10), var(--surface-strong))",
+  "linear-gradient(145deg, rgba(51, 65, 85, 0.14), rgba(99, 102, 241, 0.10), var(--surface-strong))",
+  "linear-gradient(145deg, rgba(99, 102, 241, 0.12), rgba(71, 85, 105, 0.10), var(--surface-strong))",
+  "linear-gradient(145deg, rgba(100, 116, 139, 0.14), rgba(79, 70, 229, 0.08), var(--surface-strong))",
+] as const;
 
 const EMPTY_TURNS: Turn[] = [];
 
@@ -200,6 +218,28 @@ export default function Home() {
   const [mentionStartPos, setMentionStartPos] = useState<number>(0);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
 
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authReason, setAuthReason] = useState<"create" | "manual">("manual");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [buyCreditsOpen, setBuyCreditsOpen] = useState(false);
+  const [paymentNotice, setPaymentNotice] = useState<{
+    tone: "success" | "error" | "info";
+    text: string;
+  } | null>(null);
+  const [pendingCreate, setPendingCreate] = useState<{
+    text: string;
+    baseTurnsList: Turn[];
+    overrideAttachment?: AttachmentItem;
+    extraOptions?: {
+      reviseStepId?: string;
+      existingRunId?: string;
+      clarificationAnswers?: Record<string, string>;
+      targetTurnKey?: string;
+    };
+  } | null>(null);
+
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
@@ -208,23 +248,69 @@ export default function Home() {
   const resumedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    void loadFromSupabase();
+    try {
+      const saved = window.localStorage.getItem("prism-atelier-theme");
+      if (saved === "dark" || saved === "light") {
+        document.documentElement.dataset.theme = saved;
+        queueMicrotask(() => setTheme(saved));
+      } else {
+        document.documentElement.dataset.theme = "light";
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
     let active = true;
+    fetch("/api/auth/session")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active) return;
+        if (data?.user) {
+          setAuthUser(data.user as AuthUser);
+          void loadFromSupabase();
+          fetch("/api/conversations")
+            .then((res) => (res.ok ? res.json() : null))
+            .then((convData) => {
+              if (active && Array.isArray(convData?.conversations)) {
+                setRemoteConversations(convData.conversations);
+              }
+            })
+            .catch(() => { });
+        } else {
+          clearRecentsState();
+          setRemoteConversations([]);
+          setStoredActiveChatId(undefined);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        clearRecentsState();
+        setStoredActiveChatId(undefined);
+      });
+
+    try {
+      const url = new URL(window.location.href);
+      const errParam = url.searchParams.get("auth_error");
+      if (errParam) {
+        url.searchParams.delete("auth_error");
+        window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+        queueMicrotask(() => {
+          setAuthError(errParam);
+          setAuthReason("manual");
+          setAuthModalOpen(true);
+        });
+      }
+    } catch {
+      // Ignore URL parse errors
+    }
+
     fetch("/api/templates")
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
         if (Array.isArray(data.templates) && data.templates.length > 0) setTemplatesCatalog(data.templates);
       })
-      .catch(() => {});
-    fetch("/api/conversations")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && Array.isArray(data?.conversations)) {
-          setRemoteConversations(data.conversations);
-        }
-      })
-      .catch(() => {});
+      .catch(() => { });
     return () => {
       active = false;
     };
@@ -250,7 +336,7 @@ export default function Home() {
           setRunsByProject((prev) => ({ ...prev, [activeChatId]: byKey }));
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => {
       active = false;
     };
@@ -308,16 +394,36 @@ export default function Home() {
           body: JSON.stringify(
             attempt === 0
               ? body
-              : { kind: "resume", responseId: last!.id, projectId: chatId, turnKey: key },
+              : {
+                  kind: "resume",
+                  responseId: last!.id,
+                  projectId: chatId,
+                  turnKey: key,
+                  runId: currentTurns.find((t) => t.key === key)?.workflowRun?.id,
+                  model,
+                  videoModel,
+                },
           ),
         });
         if (!res.ok || !res.body) {
-          const msg = await res.json().catch(() => null);
+          const msg = (await res.json().catch(() => null)) as
+            | { error?: string; code?: string; availableCredits?: number }
+            | null;
+          if (res.status === 402 || msg?.code === "INSUFFICIENT_CREDITS") {
+            if (typeof msg?.availableCredits === "number") {
+              setAuthUser((prev) => (prev ? { ...prev, credits: msg.availableCredits! } : prev));
+            }
+            setPaymentNotice({
+              tone: "error",
+              text: msg?.error || "Not enough credits to generate. Please top up to continue.",
+            });
+            setBuyCreditsOpen(true);
+          }
           throw new Error(msg?.error ?? `Request failed (${res.status}).`);
         }
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
         let buf = "";
-        for (;;) {
+        for (; ;) {
           const { value, done } = await reader.read();
           if (done) break;
           buf += value;
@@ -327,6 +433,15 @@ export default function Home() {
             if (!line.trim()) continue;
             const event = JSON.parse(line) as WorkflowStreamEvent & { snapshot?: Snapshot; error?: string };
             if ("error" in event && event.error) throw new Error(event.error);
+
+            if (event.type === "credits_updated") {
+              setAuthUser((prev) => (prev ? { ...prev, credits: event.credits } : prev));
+              setPaymentNotice({
+                tone: "info",
+                text: `Deducted ${formatCredits(event.deducted)} credits (${event.modelName}${event.breakdown ? ` · ${event.breakdown}` : ""}). Balance: ${formatCredits(event.credits)}`,
+              });
+              continue;
+            }
 
             if (event.type === "workflow_run") {
               setRunForProject(chatId, key, event.run);
@@ -340,6 +455,7 @@ export default function Home() {
                 );
                 const updatedRun: WorkflowRunRecord = {
                   ...existingRun,
+                  status: existingRun.status === "clarifying" ? "running" : existingRun.status,
                   steps: updatedSteps,
                   currentStepIndex: event.step.stepIndex,
                 };
@@ -375,6 +491,34 @@ export default function Home() {
       if (last && !isStopped(last)) {
         throw new Error("Lost connection to the agent. Please retry.");
       }
+
+      // Guarantee workflow card never remains stuck on "clarifying"/"running" after generation finishes
+      const settledTurn = currentTurns.find((t) => t.key === key);
+      if (
+        last?.phase === "finished" &&
+        settledTurn?.workflowRun &&
+        (settledTurn.workflowRun.status === "clarifying" || settledTurn.workflowRun.status === "running")
+      ) {
+        const isFailure = ["failed", "cancelled", "incomplete"].includes(last.status);
+        const reconciledRun: WorkflowRunRecord = {
+          ...settledTurn.workflowRun,
+          status: isFailure ? "failed" : "completed",
+          steps: settledTurn.workflowRun.steps.map((s) =>
+            s.status === "completed" || s.status === "failed"
+              ? s
+              : {
+                  ...s,
+                  status: isFailure ? (s.status === "running" ? "failed" : s.status) : "completed",
+                  outputPayload: {
+                    ...s.outputPayload,
+                    summary: s.outputPayload?.summary || (isFailure ? "Did not complete" : "Completed"),
+                  },
+                },
+          ),
+        };
+        setRunForProject(chatId, key, reconciledRun);
+        commitTurn({ workflowRun: reconciledRun, clarification: undefined });
+      }
       void refreshAssets(chatId);
     } catch (err) {
       commitTurn({ error: err instanceof Error ? err.message : "Something went wrong." });
@@ -402,6 +546,9 @@ export default function Home() {
         responseId,
         projectId: activeChatId,
         turnKey: lastTurn.key,
+        runId: lastTurn.workflowRun?.id,
+        model,
+        videoModel,
       });
     }, 0);
     return () => clearTimeout(timer);
@@ -416,16 +563,53 @@ export default function Home() {
       existingRunId?: string;
       clarificationAnswers?: Record<string, string>;
       targetTurnKey?: string;
+      bypassAuthCheck?: boolean;
+      overrideAuthUser?: AuthUser;
     },
   ) {
     const p = (text ?? "").trim();
     if ((!p && !activeTemplate && !extraOptions?.reviseStepId) || busy || uploading) return;
 
+    const activeUser = extraOptions?.overrideAuthUser ?? authUser;
+    if (!activeUser && !extraOptions?.bypassAuthCheck) {
+      setPendingCreate({
+        text: p,
+        baseTurnsList,
+        overrideAttachment,
+        extraOptions,
+      });
+      setAuthError(null);
+      setAuthReason("create");
+      setAuthModalOpen(true);
+      return;
+    }
+
+    const templateToUse = extraOptions?.reviseStepId ? null : activeTemplate;
+    if (activeUser) {
+      const targetImageModel =
+        templateToUse?.presetConfig?.modelPreference &&
+        IMAGE_MODELS.some((m) => m.id === templateToUse.presetConfig.modelPreference)
+          ? templateToUse.presetConfig.modelPreference
+          : model;
+      const estimate = estimateGenerationCredits({
+        imageModel: targetImageModel,
+        videoModel,
+        prompt: p || templateToUse?.promptTemplate,
+      });
+      if (activeUser.credits < estimate.requiredCredits) {
+        setPaymentNotice({
+          tone: "error",
+          text: `Not enough credits for ${estimate.rate.name}: needs at least ${formatCredits(estimate.requiredCredits)} credits (${estimate.rate.rateLabel}), you have ${formatCredits(activeUser.credits)}.`,
+        });
+        setBuyCreditsOpen(true);
+        return;
+      }
+    }
+
     const key = extraOptions?.targetTurnKey ?? crypto.randomUUID();
     const chatId = activeChatId ?? crypto.randomUUID();
     if (!activeChatId) setStoredActiveChatId(chatId);
 
-    const templateToUse = extraOptions?.reviseStepId ? null : activeTemplate;
     const activeAttachment = overrideAttachment;
 
     // Resolve mentioned asset IDs from explicit selection + @handles typed in message
@@ -442,17 +626,17 @@ export default function Home() {
     const isExistingTurnUpdate = Boolean(extraOptions?.targetTurnKey);
     const nextTurns: Turn[] = isExistingTurnUpdate
       ? baseTurnsList.map((t) =>
-          t.key === key ? { ...t, error: undefined, clarification: undefined } : t,
-        )
+        t.key === key ? { ...t, error: undefined, clarification: undefined } : t,
+      )
       : [
-          ...baseTurnsList,
-          {
-            key,
-            prompt: p || templateToUse?.title || "Image Creation",
-            imageUrl: activeAttachment?.kind === "image" ? activeAttachment.url : undefined,
-            attachment: activeAttachment,
-          },
-        ];
+        ...baseTurnsList,
+        {
+          key,
+          prompt: p || templateToUse?.title || "Image Creation",
+          imageUrl: activeAttachment?.kind === "image" ? activeAttachment.url : undefined,
+          attachment: activeAttachment,
+        },
+      ];
 
     upsertRecent({
       id: chatId,
@@ -558,6 +742,17 @@ export default function Home() {
       setUrlInputOpen(false);
     } catch {
       alert("Please enter a valid URL (e.g. https://example.com/image.png).");
+    }
+  }
+
+  function toggleTheme() {
+    const next = theme === "light" ? "dark" : "light";
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    try {
+      window.localStorage.setItem("prism-atelier-theme", next);
+    } catch {
+      // Ignore storage errors
     }
   }
 
@@ -743,13 +938,13 @@ export default function Home() {
     >
       {activeMentionedAssets.length > 0 && (
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
             Continuity Assets:
           </span>
           {activeMentionedAssets.map((asset) => (
             <span
               key={asset.id}
-              className="inline-flex items-center gap-1 rounded-full border border-teal-400/35 bg-teal-400/12 px-2.5 py-0.5 text-[11px] font-medium text-teal-200"
+              className="inline-flex items-center gap-1 rounded-full border border-[#4f46e5]/30 bg-[#4f46e5]/10 px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink)]"
             >
               <span>@{asset.handle}</span>
               <span className="text-[9px] opacity-75">({asset.assetType})</span>
@@ -776,19 +971,19 @@ export default function Home() {
       )}
 
       {(attachment || uploading) && (
-        <div className="mb-2.5 flex items-center gap-2.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-slate-300 backdrop-blur-md">
+        <div className="mb-2.5 flex items-center gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] backdrop-blur-md">
           {uploading ? (
             <span className="flex items-center gap-2">
               <Spinner /> Uploading media…
             </span>
           ) : attachment?.kind === "image" ? (
             <>
-              <img src={attachment.url} alt="" className="h-9 w-9 rounded-lg object-cover ring-1 ring-white/15" />
+              <img src={attachment.url} alt="" className="h-9 w-9 rounded-lg object-cover ring-1 ring-[var(--line)]" />
               <span className="truncate font-medium">{attachment.name || "Reference image"}</span>
               <button
                 type="button"
                 onClick={() => setAttachment(undefined)}
-                className="ml-auto rounded-md px-1.5 py-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                className="ml-auto rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 ✕
               </button>
@@ -799,27 +994,27 @@ export default function Home() {
                 src={attachment.url}
                 muted
                 playsInline
-                className="h-9 w-14 rounded-lg bg-black object-cover ring-1 ring-white/15"
+                className="h-9 w-14 rounded-lg bg-black object-cover ring-1 ring-[var(--line)]"
               />
               <span className="truncate font-medium">{attachment.name || "Reference video"}</span>
               <button
                 type="button"
                 onClick={() => setAttachment(undefined)}
-                className="ml-auto rounded-md px-1.5 py-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                className="ml-auto rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 ✕
               </button>
             </>
           ) : (
             <>
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-400/15 text-sky-300">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#4f46e5]/12 text-[var(--violet)]">
                 <LinkIcon className="h-3.5 w-3.5" />
               </span>
-              <span className="truncate font-medium text-sky-200">{attachment?.url}</span>
+              <span className="truncate font-medium text-[var(--ink)]">{attachment?.url}</span>
               <button
                 type="button"
                 onClick={() => setAttachment(undefined)}
-                className="ml-auto rounded-md px-1.5 py-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                className="ml-auto rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 ✕
               </button>
@@ -829,8 +1024,8 @@ export default function Home() {
       )}
 
       {urlInputOpen && (
-        <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-white/12 bg-[#0b0e18]/95 p-2 text-xs backdrop-blur-xl">
-          <LinkIcon className="ml-1 h-4 w-4 shrink-0 text-sky-300" />
+        <div className="prism-glass-strong mb-2.5 flex flex-wrap items-center gap-2 rounded-2xl p-2 text-xs sm:flex-nowrap">
+          <LinkIcon className="ml-1 h-4 w-4 shrink-0 text-[var(--violet)]" />
           <input
             type="url"
             value={urlDraft}
@@ -844,511 +1039,150 @@ export default function Home() {
               }
             }}
             placeholder="Paste an image, video, or reference webpage URL (https://…)"
-            className="flex-1 bg-transparent text-slate-100 placeholder:text-slate-500 outline-none"
+            className="min-w-0 flex-1 bg-transparent text-[var(--ink)] placeholder:text-[var(--muted)] outline-none"
           />
           <button
             type="button"
             onClick={attachUrl}
-            className="rounded-lg bg-teal-300 px-3 py-1 font-semibold text-slate-950 hover:bg-teal-200"
+            className="rounded-xl bg-[var(--violet)] px-3 py-1 font-semibold text-white transition hover:brightness-110"
           >
             Attach
           </button>
           <button
             type="button"
             onClick={() => setUrlInputOpen(false)}
-            className="rounded-lg px-2 py-1 text-slate-400 hover:bg-white/10 hover:text-white"
+            className="rounded-xl px-2 py-1 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
           >
             Cancel
           </button>
         </div>
       )}
 
-      {/* Luminous gradient outer frame */}
-      <div
-        className={`group/composer relative rounded-3xl p-[1px] transition-all duration-300 ${
-          isLanding
-            ? "bg-gradient-to-r from-teal-400/40 via-indigo-400/35 to-rose-400/35 shadow-[0_20px_60px_-20px_rgba(45,212,191,0.28)] focus-within:from-teal-300/75 focus-within:via-sky-400/70 focus-within:to-violet-400/75"
-            : "bg-gradient-to-r from-white/15 via-teal-400/20 to-indigo-400/20 focus-within:from-teal-400/55 focus-within:to-indigo-400/55"
-        }`}
+      {/* Animated rainbow-border prompt box with 3D cursor tilt */}
+      <Tilt3DPanel
+        maxTilt={2.5}
+        scale={1}
+        className={`ca-prompt relative rounded-[30px] bg-[var(--surface-strong)] shadow-[var(--shadow-glass)] transition-[box-shadow] ${isLanding ? "p-3.5 sm:p-4" : "p-2.5"}`}
       >
-        <div
-          className={`relative rounded-[23px] bg-[#0b0d15]/92 backdrop-blur-2xl ${
-            isLanding ? "p-3.5 sm:p-4" : "p-2.5"
-          }`}
-        >
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*,video/*"
-            hidden
-            onChange={(e) => onFile(e.target.files?.[0])}
-          />
-
-          <div className="relative">
-            <MentionAutocomplete
-              open={mentionOpen}
-              query={mentionQuery}
-              assets={projectAssets}
-              activeIndex={mentionActiveIdx}
-              direction={isLanding ? "down" : "up"}
-              onSelect={insertAssetMention}
-              onAddNewAsset={() => {
-                setMentionOpen(false);
-                if (!activeChatId) setStoredActiveChatId(crypto.randomUUID());
-                setAddAssetModalOpen(true);
-              }}
-            />
-            {isLanding && !(prompt ?? "") && <AnimatedPlaceholder sentences={PROMPT_HINTS} />}
-            <textarea
-              ref={promptRef}
-              value={prompt ?? ""}
-              onChange={(e) => handlePromptChange(e.target.value, e.target.selectionStart)}
-              onKeyDown={(e) => {
-                if (mentionOpen && filteredMentionAssets.length > 0) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setMentionActiveIdx((idx) => (idx + 1) % filteredMentionAssets.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setMentionActiveIdx((idx) =>
-                      (idx - 1 + filteredMentionAssets.length) % filteredMentionAssets.length,
-                    );
-                    return;
-                  }
-                  if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
-                    e.preventDefault();
-                    insertAssetMention(filteredMentionAssets[mentionActiveIdx] ?? filteredMentionAssets[0]);
-                    return;
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setMentionOpen(false);
-                    return;
-                  }
-                }
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-              rows={isLanding ? 3 : 1}
-              aria-label="Prompt input"
-              placeholder={
-                isLanding
-                  ? undefined
-                  : "Type @ to mention saved assets, or ask for refinements…"
-              }
-              className="studio-scroll relative z-10 max-h-44 w-full resize-none bg-transparent px-2 py-1 text-sm text-slate-100 placeholder:text-slate-500 outline-none sm:text-[15px]"
-            />
-          </div>
-
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
-            <div className="relative flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                title="Upload image or video"
-                onClick={() => fileRef.current?.click()}
-                disabled={uploading}
-                className="flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 text-xs font-medium text-slate-300 transition hover:border-teal-400/40 hover:bg-teal-400/10 hover:text-white disabled:opacity-40"
-              >
-                <span className="text-base leading-none">+</span>
-                <span className="hidden sm:inline">Media</span>
-              </button>
-
-              <button
-                type="button"
-                title="Attach a reference URL"
-                onClick={() => setUrlInputOpen((v) => !v)}
-                className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition ${
-                  urlInputOpen
-                    ? "border-sky-400/50 bg-sky-400/15 text-sky-200"
-                    : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-sky-400/40 hover:bg-sky-400/10 hover:text-white"
-                }`}
-              >
-                <LinkIcon className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">URL</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setLibraryModalOpen(true)}
-                className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition ${
-                  activeTemplate
-                    ? "border-indigo-400/50 bg-indigo-400/15 text-indigo-200 shadow-[0_0_20px_-6px_rgba(129,140,248,0.5)]"
-                    : "border-white/10 bg-white/[0.04] text-indigo-200 hover:border-indigo-400/45 hover:bg-indigo-400/12"
-                }`}
-              >
-                <TemplateGridIcon className="h-3.5 w-3.5" />
-                <span>{activeTemplate ? activeTemplate.title : "Image Templates"}</span>
-              </button>
-
-              {activeTemplate && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTemplate(null);
-                    setTemplateVariables({});
-                  }}
-                  title="Clear selected template"
-                  className="flex h-7 w-7 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-xs text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-400/10 hover:text-rose-200"
-                >
-                  ✕
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <div className="hidden sm:block">
-                <ModelSelector
-                  imageModel={model}
-                  videoModel={videoModel}
-                  onImageChange={(id) => {
-                    setModel(id);
-                    setVideoModel(undefined);
-                  }}
-                  onVideoChange={(id) => {
-                    setVideoModel(id);
-                    setModel(undefined);
-                  }}
-                  direction={isLanding ? "down" : "up"}
-                  compact
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy || uploading || (!(prompt ?? "").trim() && !activeTemplate)}
-                title={(prompt ?? "").trim() || activeTemplate ? "Send" : "Type a prompt first"}
-                className="sheen-btn flex h-8 items-center gap-1.5 rounded-full bg-gradient-to-r from-teal-300 via-sky-300 to-indigo-300 px-4 text-xs font-semibold text-slate-950 shadow-[0_6px_24px_-6px_rgba(56,189,248,0.65)] transition enabled:hover:scale-[1.03] enabled:hover:brightness-105 enabled:active:translate-y-0.5 enabled:active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-30"
-              >
-                <SparklesIcon className="h-3.5 w-3.5" />
-                <span>{busy ? "Creating…" : "Create"}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </form>
-  );
-
-  return (
-    <div className="relative flex h-dvh overflow-hidden bg-[#07080d] text-slate-100">
-      {/* Ambient Artistic Aurora & Dot Canvas */}
-      <div className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div className="atelier-dots absolute inset-0 opacity-45" />
-        <div className="animate-aurora absolute -top-36 left-1/4 h-[420px] w-[420px] rounded-full bg-teal-500/12 blur-[120px]" />
-        <div className="animate-aurora-delayed absolute top-1/4 -right-24 h-[460px] w-[460px] rounded-full bg-indigo-500/14 blur-[130px]" />
-        <div className="animate-aurora absolute -bottom-32 left-1/3 h-[380px] w-[380px] rounded-full bg-rose-500/10 blur-[130px]" />
-      </div>
-
-      {/* New Chat Confirmation Modal while generating */}
-      {confirmNewChatOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="confirm-new-chat-title"
-            className="animate-pop-in w-full max-w-sm rounded-2xl border border-white/14 bg-[#0b0e18]/95 p-5 shadow-2xl backdrop-blur-2xl"
-          >
-            <h3 id="confirm-new-chat-title" className="text-sm font-semibold text-white">
-              Are you sure you want to open a new chat?
-            </h3>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-              Your current generation is still running and will finish safely in Recents, or you can stay in this chat.
-            </p>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmNewChatOpen(false)}
-                className="rounded-xl border border-white/12 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/10"
-              >
-                No, stay here
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmNewChatOpen(false);
-                  performNewChat();
-                }}
-                className="rounded-xl bg-gradient-to-r from-teal-300 to-sky-300 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:brightness-105"
-              >
-                Yes, open new chat
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Mobile backdrop only when explicitly opened on < md */}
-      {mobileSidebarOpen && (
-        <div
-          onClick={() => setMobileSidebarOpen(false)}
-          className="fixed inset-0 z-30 bg-black/50 backdrop-blur-xs md:hidden"
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/*,video/*"
+          hidden
+          onChange={(e) => onFile(e.target.files?.[0])}
         />
-      )}
 
-      {/* Left Sidebar: Floating Atelier Recents Rail */}
-      <aside
-        className={`flex shrink-0 flex-col overflow-hidden transition-all duration-300 ${
-          mobileSidebarOpen
-            ? "fixed inset-y-0 left-0 z-40 w-68 p-2.5 md:static md:z-20 md:pr-0"
-            : "hidden md:flex md:static md:z-20"
-        } ${
-          sidebarOpen ? "md:w-68 md:p-2.5 md:pr-0" : "md:w-16 md:p-2.5 md:pr-0"
-        }`}
-      >
-        <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-white/[0.03] backdrop-blur-2xl">
-          <div className="flex items-center justify-between border-b border-white/[0.06] px-3 py-3">
-            {sidebarOpen && (
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-teal-400/25 via-sky-400/20 to-indigo-400/30 ring-1 ring-white/15 text-teal-200">
-                  <PrismIcon className="h-4 w-4" />
-                </span>
-                <div className="min-w-0">
-                  <span className="block truncate text-xs font-semibold tracking-wide text-white">
-                    Creative Agent
-                  </span>
-                  <span className="block text-[10px] tracking-widest uppercase text-teal-300/75">
-                    Atelier
-                  </span>
-                </div>
-              </div>
-            )}
-            <div className="ml-auto flex items-center gap-1">
-              {sidebarOpen && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchOpen((v) => !v);
-                    if (searchOpen) setSearchQuery("");
-                  }}
-                  title="Search recents"
-                  className={`rounded-lg p-1.5 transition ${
-                    searchOpen
-                      ? "bg-teal-400/15 text-teal-200"
-                      : "text-slate-400 hover:bg-white/[0.06] hover:text-white"
-                  }`}
-                >
-                  <SearchIcon className="h-4 w-4" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  if (mobileSidebarOpen) {
-                    setMobileSidebarOpen(false);
-                  } else {
-                    setSidebarOpen((v) => !v);
-                  }
-                }}
-                title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
-                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
-              >
-                <SidebarIcon className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          {sidebarOpen ? (
-            <div className="flex flex-1 flex-col overflow-hidden p-2.5">
-              {searchOpen && (
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter creations…"
-                  className="mb-2.5 w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 outline-none focus:border-teal-400/50"
-                />
-              )}
-
-              <button
-                type="button"
-                onClick={newChat}
-                className={`group flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition ${
-                  !activeChatId
-                    ? "bg-gradient-to-r from-teal-400/20 via-sky-400/15 to-indigo-400/15 text-white ring-1 ring-teal-300/35 shadow-[0_6px_24px_-10px_rgba(45,212,191,0.5)]"
-                    : "border border-white/[0.07] bg-white/[0.03] text-slate-300 hover:bg-white/[0.07] hover:text-white"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <PlusChatIcon className="h-4 w-4 text-teal-300" />
-                  <span>New Canvas</span>
-                </span>
-                <span className="text-[10px] text-teal-300/80 opacity-80 group-hover:opacity-100">✦</span>
-              </button>
-
-              <div className="mt-4 mb-2 flex items-center justify-between px-1.5">
-                <span className="text-[11px] font-semibold uppercase tracking-widest text-slate-500">
-                  Recents
-                </span>
-                {mergedHistory.length > 0 && (
-                  <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-slate-400">
-                    {mergedHistory.length}
-                  </span>
-                )}
-              </div>
-
-              {mergedHistory.length === 0 ? (
-                <div className="flex flex-1 flex-col items-center justify-center px-4 text-center">
-                  <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-gradient-to-br from-teal-500/10 to-indigo-500/10 text-teal-300/80">
-                    <SparklesIcon className="h-5 w-5" />
-                  </div>
-                  <p className="text-xs font-medium text-slate-400">
-                    {searchQuery ? "No matching sessions" : "Canvas history is clear"}
-                  </p>
-                  <p className="mt-1 text-[11px] text-slate-600">
-                    {searchQuery ? "Try another keyword" : "Your generated threads appear here"}
-                  </p>
-                </div>
-              ) : (
-                <div className="studio-scroll flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-                  {mergedHistory.map((entry) => {
-                    if (entry.kind === "local") {
-                      const chat = entry.item;
-                      const isActive = chat.id === activeChatId;
-                      const isChatBusy = Boolean(busyChats[chat.id]);
-                      return (
-                        <div
-                          key={chat.id}
-                          className={`group relative flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition-all duration-200 ${
-                            isActive
-                              ? "bg-white/[0.09] text-white ring-1 ring-white/15 shadow-[0_6px_20px_-10px_rgba(45,212,191,0.4)]"
-                              : "text-slate-400 hover:translate-x-0.5 hover:bg-white/[0.05] hover:text-slate-200"
-                          }`}
-                        >
-                          {isActive && (
-                            <span className="h-5 w-1 shrink-0 rounded-full bg-gradient-to-b from-teal-300 to-indigo-400" />
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => openRecent(chat)}
-                            className="min-w-0 flex-1 text-left"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              {isChatBusy && (
-                                <span
-                                  title="Generating in background"
-                                  className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-teal-300"
-                                />
-                              )}
-                              <span className="truncate font-medium">{chat.title}</span>
-                            </div>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-500">
-                              <span>
-                                {isChatBusy
-                                  ? "Generating…"
-                                  : `${chat.turns.length} ${chat.turns.length === 1 ? "step" : "steps"}`}
-                              </span>
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => deleteRecent(chat.id)}
-                            title="Remove from recents"
-                            className="rounded-md p-1 text-slate-500 opacity-0 transition hover:bg-white/10 hover:text-rose-300 group-hover:opacity-100"
-                          >
-                            ✕
-                          </button>
-                        </div>
-                      );
-                    }
-
-                    const remote = entry.item;
-                    const isActive = remote.conversationId === conversationId;
-                    const isLoading = loadingRemoteId === remote.id;
-                    return (
-                      <div
-                        key={`remote-${remote.id}`}
-                        className={`group relative flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition-all duration-200 ${
-                          isActive
-                            ? "bg-white/[0.09] text-white ring-1 ring-white/15"
-                            : "text-slate-400 hover:translate-x-0.5 hover:bg-white/[0.05] hover:text-slate-200"
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => openRemoteConversation(remote)}
-                          disabled={isLoading}
-                          className="min-w-0 flex-1 text-left disabled:opacity-50"
-                        >
-                          <div className="truncate font-medium">{remote.title}</div>
-                          <div className="mt-0.5 text-[10px] text-slate-500">
-                            {isLoading ? "Loading…" : "Cloud session"}
-                          </div>
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {dbStatus.loaded && (
-                <div className="mt-2.5 border-t border-white/[0.06] pt-2.5 px-1">
-                  {dbStatus.configured ? (
-                    <div
-                      title={dbStatus.error || "Connected to Supabase Postgres"}
-                      className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[11px] ${
-                        dbStatus.error
-                          ? "border-amber-400/25 bg-amber-400/10 text-amber-200"
-                          : "border-emerald-400/20 bg-emerald-400/10 text-emerald-200/90"
-                      }`}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                          dbStatus.error ? "bg-amber-300" : "bg-emerald-400"
-                        }`}
-                      />
-                      <span className="truncate">
-                        {dbStatus.error ? "Supabase schema needed" : "Supabase connected"}
-                      </span>
-                    </div>
-                  ) : (
-                    <div
-                      title="Add NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or NEXT_PUBLIC_SUPABASE_ANON_KEY) to .env.local"
-                      className="flex items-center gap-2 rounded-xl border border-amber-400/25 bg-amber-400/10 px-2.5 py-1.5 text-[11px] text-amber-200"
-                    >
-                      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-300" />
-                      <span className="truncate">Add Supabase keys to .env.local</span>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="hidden flex-1 flex-col items-center gap-2 py-3 md:flex">
-              <button
-                type="button"
-                onClick={newChat}
-                title="New Canvas"
-                className="rounded-xl border border-white/10 bg-teal-400/10 p-2 text-teal-300 transition hover:bg-teal-400/20"
-              >
-                <PlusChatIcon className="h-4 w-4" />
-              </button>
-            </div>
-          )}
+        <div className="relative">
+          <MentionAutocomplete
+            open={mentionOpen}
+            query={mentionQuery}
+            assets={projectAssets}
+            activeIndex={mentionActiveIdx}
+            direction={isLanding ? "down" : "up"}
+            onSelect={insertAssetMention}
+            onAddNewAsset={() => {
+              setMentionOpen(false);
+              if (!activeChatId) setStoredActiveChatId(crypto.randomUUID());
+              setAddAssetModalOpen(true);
+            }}
+          />
+          {isLanding && !(prompt ?? "") && <AnimatedPlaceholder sentences={PROMPT_HINTS} />}
+          <textarea
+            ref={promptRef}
+            value={prompt ?? ""}
+            onChange={(e) => handlePromptChange(e.target.value, e.target.selectionStart)}
+            onKeyDown={(e) => {
+              if (mentionOpen && filteredMentionAssets.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionActiveIdx((idx) => (idx + 1) % filteredMentionAssets.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionActiveIdx((idx) =>
+                    (idx - 1 + filteredMentionAssets.length) % filteredMentionAssets.length,
+                  );
+                  return;
+                }
+                if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+                  e.preventDefault();
+                  insertAssetMention(filteredMentionAssets[mentionActiveIdx] ?? filteredMentionAssets[0]);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setMentionOpen(false);
+                  return;
+                }
+              }
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                send();
+              }
+            }}
+            rows={isLanding ? 3 : 1}
+            aria-label="Prompt input"
+            placeholder={
+              isLanding
+                ? undefined
+                : "Type @ to mention saved assets, or ask for refinements…"
+            }
+            className="studio-scroll relative z-10 max-h-44 w-full resize-none border-0 bg-transparent px-2 py-1 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] outline-none focus:outline-none focus-visible:outline-none sm:text-[15px]"
+          />
         </div>
-      </aside>
 
-      {/* Main Content Area */}
-      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
-        <header className="relative z-30 flex items-center justify-between border-b border-white/[0.06] bg-[#07080d]/60 px-4 py-3 backdrop-blur-xl sm:px-6">
-          <div className="flex items-center gap-2.5">
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-2.5">
+          <div className="relative flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setMobileSidebarOpen(true)}
-              title="Open recents"
-              className="rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-slate-300 hover:bg-white/[0.08] hover:text-white md:hidden"
+              title="Upload image or video"
+              onClick={() => fileRef.current?.click()}
+              disabled={uploading}
+              className="flex h-8 items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-3 text-xs font-medium text-[var(--ink)] transition hover:-translate-y-0.5 hover:border-[#4f46e5]/45 disabled:opacity-40"
             >
-              <SidebarIcon className="h-4 w-4" />
+              <span className="text-base leading-none">+</span>
+              <span className="hidden sm:inline">Media</span>
             </button>
-            <h1 className="text-sm font-semibold tracking-wide text-slate-100 sm:text-base">
-              Creative Agent
-            </h1>
-            <span className="hidden items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 sm:inline-flex">
-              <span className={`h-1.5 w-1.5 rounded-full ${busy ? "animate-ping bg-sky-300" : "bg-emerald-400"}`} />
-              {busy ? "Generating" : "Studio Ready"}
-            </span>
+
+            <button
+              type="button"
+              title="Attach a reference URL"
+              onClick={() => setUrlInputOpen((v) => !v)}
+              className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:-translate-y-0.5 ${urlInputOpen
+                ? "border-[#4f46e5]/50 bg-[#4f46e5]/12 text-[var(--violet)]"
+                : "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)] hover:border-[#4f46e5]/45"
+                }`}
+            >
+              <LinkIcon className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">URL</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLibraryModalOpen(true)}
+              className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:-translate-y-0.5 ${activeTemplate
+                ? "border-[#4f46e5]/50 bg-[#4f46e5]/12 text-[var(--ink)] shadow-sm"
+                : "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)] hover:border-[#4f46e5]/45"
+                }`}
+            >
+              <TemplateGridIcon className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
+              <span className="max-w-[130px] truncate sm:max-w-none">{activeTemplate ? activeTemplate.title : "Image Templates"}</span>
+            </button>
+
+            {activeTemplate && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTemplate(null);
+                  setTemplateVariables({});
+                }}
+                title="Clear selected template"
+                className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] text-xs text-[var(--muted)] transition hover:border-rose-500/45 hover:text-rose-500"
+              >
+                ✕
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -1363,37 +1197,512 @@ export default function Home() {
                 setVideoModel(id);
                 setModel(undefined);
               }}
+              direction={isLanding ? "down" : "up"}
+              compact
             />
+            <button
+              type="submit"
+              disabled={busy || uploading || (!(prompt ?? "").trim() && !activeTemplate)}
+              title={(prompt ?? "").trim() || activeTemplate ? "Send" : "Type a prompt first"}
+              className="ca-create flex h-8 items-center gap-1.5 rounded-full bg-gradient-to-r from-[#4f46e5] to-[#3730a3] px-4 text-xs font-semibold text-white shadow-[0_10px_26px_-8px_rgba(79,70,229,0.5)] enabled:active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <SparklesIcon className="h-3.5 w-3.5" />
+              <span>{busy ? "Creating…" : "Create"}</span>
+            </button>
+          </div>
+        </div>
+      </Tilt3DPanel>
+    </form>
+  );
+
+  return (
+    <div className="relative flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--ink)]">
+      {/* Fixed 3-Blob Prism Background Layer */}
+      <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" style={{ opacity: "var(--blob-opacity)" }}>
+        <div
+          className="prism-blob-a absolute -top-40 left-[10%] h-[520px] w-[520px] rounded-full blur-[120px]"
+          style={{ background: "var(--violet)" }}
+        />
+        <div
+          className="prism-blob-b absolute top-[18%] -right-24 h-[500px] w-[500px] rounded-full blur-[125px]"
+          style={{ background: "var(--coral)" }}
+        />
+        <div
+          className="prism-blob-c absolute -bottom-44 left-[36%] h-[480px] w-[480px] rounded-full blur-[120px]"
+          style={{ background: "var(--mint)" }}
+        />
+      </div>
+
+      {/* New Chat Confirmation Modal while generating */}
+      {confirmNewChatOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-new-chat-title"
+            className="prism-glass-strong animate-pop-in w-full max-w-sm rounded-3xl p-5 shadow-2xl"
+          >
+            <h3 id="confirm-new-chat-title" className="text-sm font-semibold text-[var(--ink)]">
+              Are you sure you want to open a new chat?
+            </h3>
+            <p className="mt-1.5 text-xs leading-relaxed text-[var(--muted)]">
+              Your current generation is still running and will finish safely in Recents, or you can stay in this chat.
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmNewChatOpen(false)}
+                className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-3.5 py-1.5 text-xs font-medium text-[var(--ink)] transition hover:-translate-y-0.5"
+              >
+                No, stay here
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmNewChatOpen(false);
+                  performNewChat();
+                }}
+                className="prism-create-btn rounded-full px-3.5 py-1.5 text-xs font-semibold transition hover:-translate-y-0.5"
+              >
+                Yes, open new chat
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Recents Sidebar & Mobile Backdrop (only visible when signed in) */}
+      {authUser && (
+        <>
+          {mobileSidebarOpen && (
+            <div
+              onClick={() => setMobileSidebarOpen(false)}
+              className="fixed inset-0 z-30 bg-black/50 backdrop-blur-xs md:hidden"
+            />
+          )}
+
+          <aside
+            className={`flex shrink-0 flex-col overflow-hidden transition-all duration-300 ${mobileSidebarOpen
+              ? "fixed inset-y-0 left-0 z-40 w-68 p-2.5 pl-[max(0.625rem,env(safe-area-inset-left))] pb-[max(0.625rem,env(safe-area-inset-bottom))] pt-[max(0.625rem,env(safe-area-inset-top))] md:static md:z-20 md:p-2.5 md:pr-0"
+              : "hidden md:flex md:static md:z-20"
+              } ${sidebarOpen ? "md:w-68 md:p-2.5 md:pr-0" : "md:w-16 md:p-2.5 md:pr-0"
+              }`}
+          >
+            <div className="prism-glass flex h-full flex-col overflow-hidden rounded-[26px]">
+              <div className="flex items-center justify-between border-b border-[var(--line)] px-3.5 py-3">
+                {sidebarOpen && (
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="prism-logo-mark flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-white shadow-sm">
+                      <PrismIcon className="h-4 w-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <span className="font-display block truncate text-xs font-bold tracking-wide text-[var(--ink)]">
+                        Creative Agent
+                      </span>
+                      <span className="block text-[10px] tracking-widest uppercase text-[var(--violet)] font-semibold">
+                        Prism Atelier
+                      </span>
+                    </div>
+                  </div>
+                )}
+                <div className="ml-auto flex items-center gap-1">
+                  {sidebarOpen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchOpen((v) => !v);
+                        if (searchOpen) setSearchQuery("");
+                      }}
+                      title="Search recents"
+                      className={`rounded-lg p-1.5 transition ${searchOpen
+                        ? "bg-[#4f46e5]/12 text-[var(--violet)]"
+                        : "text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                        }`}
+                    >
+                      <SearchIcon className="h-4 w-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (mobileSidebarOpen) {
+                        setMobileSidebarOpen(false);
+                      } else {
+                        setSidebarOpen((v) => !v);
+                      }
+                    }}
+                    title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+                    className="rounded-lg p-1.5 text-[var(--muted)] transition hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                  >
+                    <SidebarIcon className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {sidebarOpen ? (
+                <div className="flex flex-1 flex-col overflow-hidden p-3">
+                  {searchOpen && (
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Filter creations…"
+                      className="mb-2.5 w-full rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] px-3 py-1.5 text-xs text-[var(--ink)] placeholder:text-[var(--muted)] outline-none focus:border-[var(--violet)]"
+                    />
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={newChat}
+                    className="sheen-btn group flex w-full items-center justify-between rounded-2xl bg-gradient-to-r from-[#4f46e5] to-[#3730a3] px-3.5 py-2.5 text-xs font-semibold text-white shadow-[0_10px_24px_-8px_rgba(79,70,229,0.45)] transition duration-200 hover:-translate-y-0.5 hover:scale-[1.02]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <PlusChatIcon className="h-4 w-4 text-white" />
+                      <span>New Canvas</span>
+                    </span>
+                    <span className="text-[11px] opacity-85 transition group-hover:opacity-100">✦</span>
+                  </button>
+
+                  <div className="mt-4 mb-2 flex items-center justify-between px-1.5">
+                    <span className="text-[11px] font-semibold uppercase tracking-widest text-[var(--muted)]">
+                      Recents
+                    </span>
+                    {mergedHistory.length > 0 && (
+                      <span className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]">
+                        {mergedHistory.length}
+                      </span>
+                    )}
+                  </div>
+
+                  {mergedHistory.length === 0 ? (
+                    <div className="flex flex-1 flex-col items-center justify-center px-4 text-center">
+                      <div className="mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--line)] bg-[#4f46e5]/10 text-[var(--violet)]">
+                        <SparklesIcon className="h-5 w-5" />
+                      </div>
+                      <p className="text-xs font-medium text-[var(--ink)]">
+                        {searchQuery ? "No matching sessions" : "Canvas history is clear"}
+                      </p>
+                      <p className="mt-1 text-[11px] text-[var(--muted)]">
+                        {searchQuery ? "Try another keyword" : "Your generated threads appear here"}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="studio-scroll flex-1 space-y-1.5 overflow-y-auto pr-0.5">
+                      {mergedHistory.map((entry) => {
+                        if (entry.kind === "local") {
+                          const chat = entry.item;
+                          const isActive = chat.id === activeChatId;
+                          const isChatBusy = Boolean(busyChats[chat.id]);
+                          return (
+                            <div
+                              key={chat.id}
+                              className={`group relative flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition-all duration-200 ${isActive
+                                ? "bg-[#4f46e5]/10 text-[var(--ink)] ring-1 ring-[#4f46e5]/30 shadow-sm"
+                                : "text-[var(--muted)] hover:translate-x-1 hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                                }`}
+                            >
+                              {isActive && (
+                                <span className="h-5 w-1 shrink-0 rounded-full bg-[#4f46e5]" />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => openRecent(chat)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  {isChatBusy && (
+                                    <span
+                                      title="Generating in background"
+                                      className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--violet)]"
+                                    />
+                                  )}
+                                  <span className="truncate font-medium">{chat.title}</span>
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[var(--muted)]">
+                                  <span>
+                                    {isChatBusy
+                                      ? "Generating…"
+                                      : `${chat.turns.length} ${chat.turns.length === 1 ? "step" : "steps"}`}
+                                  </span>
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => deleteRecent(chat.id)}
+                                title="Remove from recents"
+                                className="rounded-md p-1 text-[var(--muted)] opacity-0 transition hover:bg-rose-500/12 hover:text-rose-500 group-hover:opacity-100"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          );
+                        }
+
+                        const remote = entry.item;
+                        const isActive = remote.conversationId === conversationId;
+                        const isLoading = loadingRemoteId === remote.id;
+                        return (
+                          <div
+                            key={`remote-${remote.id}`}
+                            className={`group relative flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition-all duration-200 ${isActive
+                              ? "bg-[#4f46e5]/10 text-[var(--ink)] ring-1 ring-[#4f46e5]/30"
+                              : "text-[var(--muted)] hover:translate-x-1 hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                              }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openRemoteConversation(remote)}
+                              disabled={isLoading}
+                              className="min-w-0 flex-1 text-left disabled:opacity-50"
+                            >
+                              <div className="truncate font-medium">{remote.title}</div>
+                              <div className="mt-0.5 text-[10px] text-[var(--muted)]">
+                                {isLoading ? "Loading…" : "Cloud session"}
+                              </div>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {dbStatus.loaded && (
+                    <div className="mt-2.5 border-t border-[var(--line)] pt-2.5 px-1">
+                      {dbStatus.configured ? (
+                        <div
+                          title={dbStatus.error || "Connected to Supabase Postgres"}
+                          className={`inline-flex w-full items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-medium ${dbStatus.error
+                            ? "border-amber-500/40 bg-amber-500/12 text-[var(--ink)]"
+                            : "border-emerald-500/35 bg-emerald-500/12 text-[var(--ink)]"
+                            }`}
+                        >
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${dbStatus.error ? "bg-amber-500" : "bg-emerald-500"
+                              }`}
+                          />
+                          <span className="truncate">
+                            {dbStatus.error ? "Supabase schema needed" : "Supabase connected"}
+                          </span>
+                        </div>
+                      ) : (
+                        <div
+                          title="Add NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or NEXT_PUBLIC_SUPABASE_ANON_KEY) to .env.local"
+                          className="inline-flex w-full items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/12 px-3 py-1.5 text-[11px] font-medium text-[var(--ink)]"
+                        >
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />
+                          <span className="truncate">Add Supabase keys to .env.local</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="hidden flex-1 flex-col items-center gap-2 py-3 md:flex">
+                  <button
+                    type="button"
+                    onClick={newChat}
+                    title="New Canvas"
+                    className="rounded-xl bg-[#4f46e5] p-2 text-white shadow-md transition hover:-translate-y-0.5 hover:scale-105 hover:bg-[#4338ca]"
+                  >
+                    <PlusChatIcon className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+          </aside>
+        </>
+      )}
+
+      {/* Main Content Area */}
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
+        <header className="prism-glass sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2 border-x-0 border-t-0 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2.5 pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:flex-nowrap sm:px-6 sm:pb-3">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+            {authUser && (
+              <button
+                type="button"
+                onClick={() => setMobileSidebarOpen(true)}
+                title="Open recents"
+                aria-label="Open recents"
+                className="shrink-0 rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] p-1.5 text-[var(--ink)] transition hover:-translate-y-0.5 md:hidden"
+              >
+                <SidebarIcon className="h-4 w-4" />
+              </button>
+            )}
+            <span className="prism-logo-mark flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-white shadow-sm">
+              <PrismIcon className="h-4 w-4" />
+            </span>
+            <h1 className="font-display truncate text-sm font-bold tracking-tight text-[var(--ink)] sm:text-base">
+              Creative Agent
+            </h1>
+            <span className="hidden items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--ink)] lg:inline-flex">
+              <span className={`h-1.5 w-1.5 rounded-full ${busy ? "animate-ping bg-[#4f46e5]" : "bg-emerald-500"}`} />
+              {busy ? "Generating" : "Studio Ready"}
+            </span>
+          </div>
+
+          <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 sm:flex-nowrap sm:gap-2">
+            {/* Sun / Moon Theme Toggle */}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={theme === "dark"}
+              aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+              title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+              onClick={toggleTheme}
+              className="relative flex h-8 w-14 shrink-0 items-center rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] p-1 transition hover:-translate-y-0.5"
+            >
+              <span
+                className={`flex h-6 w-6 items-center justify-center rounded-full text-[11px] shadow-sm transition-transform duration-300 ${theme === "dark"
+                  ? "translate-x-6 bg-[#4f46e5] text-white"
+                  : "translate-x-0 bg-slate-900 text-amber-300"
+                  }`}
+              >
+                {theme === "dark" ? "☾" : "☀"}
+              </span>
+            </button>
+
+            {authUser ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setBuyCreditsOpen(true)}
+                  className="sheen-btn flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[#4f46e5] px-2.5 text-[11px] font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-[#4338ca] sm:h-9 sm:px-3.5 sm:text-xs"
+                >
+                  <span>Add Credits</span>
+                </button>
+                <div
+                  title={`Available credits: ${formatCredits(authUser.credits)}`}
+                  className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-semibold text-[var(--ink)] shadow-xs backdrop-blur-xl transition hover:-translate-y-0.5 sm:h-9 sm:px-3"
+                >
+                  <CreditGemIcon className="h-3.5 w-3.5 text-[var(--violet)]" />
+                  <span>{formatCredits(authUser.credits)}</span>
+                </div>
+                <div
+                  title={`Signed in as ${authUser.email}`}
+                  className="hidden h-9 items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs text-[var(--ink)] transition hover:-translate-y-0.5 lg:flex"
+                >
+                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#4f46e5] text-[10px] font-bold text-white">
+                    {(authUser.name || authUser.email)[0]?.toUpperCase()}
+                  </span>
+                  <span className="max-w-[96px] truncate font-medium">{authUser.name || authUser.email}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await fetch("/api/auth/logout", { method: "POST" }).catch(() => { });
+                    setAuthUser(null);
+                    setBuyCreditsOpen(false);
+                    setPaymentNotice(null);
+                    setAssetsDrawerOpen(false);
+                    setLibraryModalOpen(false);
+                    clearRecentsState();
+                    setRemoteConversations([]);
+                    setSearchQuery("");
+                    setSearchOpen(false);
+                    performNewChat();
+                  }}
+                  title="Log out"
+                  aria-label="Log out"
+                  className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 text-xs font-semibold text-[var(--ink)] transition hover:-translate-y-0.5 hover:border-rose-500/40 hover:bg-rose-500/10 sm:h-9 sm:px-3"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    className="h-3.5 w-3.5 text-[var(--muted)]"
+                  >
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" strokeLinecap="round" strokeLinejoin="round" />
+                    <path d="M16 17l5-5-5-5M21 12H9" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span className="hidden sm:inline">Log out</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthError(null);
+                  setAuthReason("manual");
+                  setAuthModalOpen(true);
+                }}
+                className="sheen-btn flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--ink)] px-3 text-xs font-semibold text-[var(--bg)] shadow-sm transition hover:-translate-y-0.5 hover:opacity-90 sm:h-9 sm:px-4"
+              >
+                <span>Log in</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={newChat}
-              className="sheen-btn flex h-9 items-center gap-1.5 rounded-full border border-white/12 bg-white/[0.05] px-3.5 text-xs font-medium text-slate-100 backdrop-blur-xl transition-all duration-200 hover:-translate-y-0.5 hover:border-teal-300/45 hover:bg-white/[0.1] hover:shadow-[0_10px_28px_-10px_rgba(45,212,191,0.45)] active:translate-y-0 sm:text-sm"
+              title="New chat"
+              aria-label="New chat"
+              className="sheen-btn flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-semibold text-[var(--ink)] shadow-xs backdrop-blur-xl transition-all duration-200 hover:-translate-y-0.5 hover:border-[#4f46e5]/45 active:translate-y-0 sm:h-9 sm:px-3.5 sm:text-sm"
             >
-              <PlusChatIcon className="h-3.5 w-3.5 text-teal-300" />
-              <span>New chat</span>
+              <PlusChatIcon className="h-3.5 w-3.5 text-[var(--violet)]" />
+              <span className="hidden min-[420px]:inline">New chat</span>
             </button>
           </div>
         </header>
 
+        {paymentNotice && (
+          <div className="pointer-events-none fixed inset-x-0 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-50 flex justify-center px-4">
+            <div
+              className={`animate-toast-bounce pointer-events-auto flex w-full max-w-md items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs font-medium shadow-2xl backdrop-blur-xl ${paymentNotice.tone === "success"
+                ? "border-emerald-500/45 bg-[var(--surface-strong)] text-[var(--ink)]"
+                : paymentNotice.tone === "error"
+                  ? "border-rose-500/45 bg-[var(--surface-strong)] text-[var(--ink)]"
+                  : "border-[#4f46e5]/45 bg-[var(--surface-strong)] text-[var(--ink)]"
+                }`}
+            >
+              <span>{paymentNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setPaymentNotice(null)}
+                className="rounded-lg px-2 py-0.5 text-[11px] text-[var(--muted)] transition hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
         <main ref={mainRef} className="studio-scroll flex-1 overflow-y-auto">
           {turns.length === 0 ? (
             <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 sm:py-12">
-              {/* Editorial Studio Hero */}
-              <div className="relative pb-7 text-center">
-                <div className="relative mb-3 inline-flex items-center gap-2 rounded-full border border-white/12 bg-white/[0.04] px-3.5 py-1.5 text-[11px] font-medium text-slate-200 backdrop-blur-md shadow-[0_8px_30px_-12px_rgba(45,212,191,0.35)]">
-                  <SparklesIcon className="h-3.5 w-3.5 text-teal-300" />
-                  <span>Visual Direction · Image &amp; Video Atelier</span>
+              {/* Editorial Studio Hero with 3D Decorative Objects */}
+              <div className="relative mx-auto flex max-w-5xl items-center justify-center gap-6 pb-8 text-center">
+                {/* Left 3D Glass Cube (Desktop >= 900px) */}
+                <div aria-hidden="true" className="prism-cube-scene pointer-events-none hidden min-[900px]:block">
+                  <div className="prism-cube">
+                    <div className="prism-cube-face prism-cube-front" />
+                    <div className="prism-cube-face prism-cube-back" />
+                    <div className="prism-cube-face prism-cube-right" />
+                    <div className="prism-cube-face prism-cube-left" />
+                    <div className="prism-cube-face prism-cube-top" />
+                    <div className="prism-cube-face prism-cube-bottom" />
+                  </div>
                 </div>
-                <h2 className="relative text-3xl font-semibold tracking-tight text-white sm:text-4xl">
-                  What do you want to{" "}
-                  <span className="animate-gradient-flow bg-gradient-to-r from-teal-300 via-sky-300 to-indigo-300 bg-clip-text text-transparent">
-                    create
-                  </span>
-                  ?
-                </h2>
-                <p className="relative mx-auto mt-2.5 max-w-xl text-sm text-slate-400">
-                  Describe an image or video, upload media or paste a URL to reference—then refine everything in follow-ups.
-                </p>
+
+                <div className="min-w-0 flex-1">
+                  <div className="relative mb-3 inline-flex items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--ink)] backdrop-blur-md shadow-xs">
+                    <SparklesIcon className="h-3.5 w-3.5 text-[var(--violet)]" />
+                    <span>Visual Direction · Image &amp; Video Atelier</span>
+                  </div>
+                  <h2 className="prism-hero-title">
+                    What do you want to create?
+                  </h2>
+                  <p className="relative mx-auto mt-3 max-w-xl text-sm leading-relaxed text-[var(--muted)]">
+                    Describe an image or video, upload media or paste a URL to reference—then refine everything in follow-ups.
+                  </p>
+                </div>
+
+                {/* Right 3D Glossy Orb & Butter Ring (Desktop >= 900px) */}
+                <div aria-hidden="true" className="pointer-events-none hidden min-[900px]:block">
+                  <div className="prism-orb-wrap">
+                    <div className="prism-orb-sphere" />
+                    <div className="prism-orb-ring" />
+                  </div>
+                </div>
               </div>
 
               {chatBoxForm(true)}
@@ -1410,11 +1719,10 @@ export default function Home() {
                         setSelectedCategory(active ? "All" : cat);
                         catalogRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
                       }}
-                      className={`rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
-                        active
-                          ? "border-teal-400/60 bg-teal-400/15 text-teal-200 shadow-[0_0_20px_-6px_rgba(45,212,191,0.5)]"
-                          : "border-white/[0.08] bg-white/[0.03] text-slate-300 hover:border-white/20 hover:bg-white/[0.07] hover:text-white"
-                      }`}
+                      className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] ${active
+                        ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)] shadow-md"
+                        : "border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[#4f46e5]/45"
+                        }`}
                     >
                       {cat}
                     </button>
@@ -1423,7 +1731,7 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={() => setLibraryModalOpen(true)}
-                  className="rounded-full border border-indigo-400/35 bg-indigo-400/12 px-3.5 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-400/20 hover:text-white"
+                  className="rounded-full border border-[#4f46e5]/30 bg-[#4f46e5]/10 px-3.5 py-1.5 text-xs font-semibold text-[var(--violet)] transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] hover:bg-[#4f46e5]/18"
                 >
                   All Image Templates ↗
                 </button>
@@ -1433,10 +1741,10 @@ export default function Home() {
               <section ref={catalogRef} className="mt-12">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex items-center gap-2.5">
-                    <div className="inline-flex items-center gap-2 rounded-2xl border border-indigo-300/30 bg-gradient-to-r from-indigo-400/15 to-teal-400/15 px-4 py-1.5 text-xs font-semibold text-white">
-                      <TemplateGridIcon className="h-3.5 w-3.5 text-indigo-200" />
+                    <div className="inline-flex items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface)] px-4 py-1.5 text-xs font-semibold text-[var(--ink)] shadow-xs">
+                      <TemplateGridIcon className="h-3.5 w-3.5 text-[var(--violet)]" />
                       <span>Image Templates</span>
-                      <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200">
+                      <span className="rounded-full bg-[#4f46e5]/12 px-1.5 py-0.5 text-[10px] font-bold text-[var(--violet)]">
                         {filteredTemplates.length}
                       </span>
                     </div>
@@ -1451,11 +1759,10 @@ export default function Home() {
                           key={cat}
                           type="button"
                           onClick={() => setSelectedCategory(cat)}
-                          className={`shrink-0 rounded-lg px-2.5 py-1 font-medium transition ${
-                            active
-                              ? "bg-white/[0.1] text-teal-200 ring-1 ring-white/15"
-                              : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                          }`}
+                          className={`shrink-0 rounded-full border px-3 py-1 font-semibold transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] ${active
+                            ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]"
+                            : "border-transparent text-[var(--muted)] hover:border-[var(--line)] hover:bg-[var(--surface)] hover:text-[var(--ink)]"
+                            }`}
                         >
                           {cat}
                         </button>
@@ -1465,92 +1772,129 @@ export default function Home() {
                 </div>
 
                 {/* Editorial Divider Title */}
-                <div className="mt-6 mb-5 flex items-center gap-3">
-                  <span className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-400">
+                <div className="mt-6 mb-5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="shrink-0 text-xs font-semibold uppercase tracking-[0.22em] text-[var(--muted)]">
                     Curated Image Presets
                   </span>
-                  <div className="h-px flex-1 bg-gradient-to-r from-white/12 via-white/[0.05] to-transparent" />
-                  <span className="text-xs text-slate-500">
+                  <div className="h-px min-w-[2rem] flex-1 bg-gradient-to-r from-[var(--line)] to-transparent" />
+                  <span className="w-full text-xs text-[var(--muted)] sm:w-auto">
                     {selectedCategory === "All" ? "Portraits, Products, Logos, Posters, Art & Restyles" : selectedCategory}
                   </span>
                 </div>
 
-                {/* Image Templates Cards Grid */}
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                  {filteredTemplates.map((tpl) => {
+                {/* Image Templates 3D Layered Cards Grid */}
+                <div className="ca-grid prism-preset-grid">
+                  {filteredTemplates.map((tpl, idx) => {
                     const isSelected = activeTemplate?.id === tpl.id;
+                    const cardGradient = PRESET_HUES[idx % PRESET_HUES.length];
+                    const hasPreview = Boolean(tpl.previewUrl);
                     return (
-                      <div
+                      <Tilt3DPresetCard
                         key={`${selectedCategory}-${tpl.id}`}
+                        maxTilt={11}
+                        scale={1.04}
                         onClick={() => selectTemplate(tpl)}
-                        role="button"
-                        tabIndex={0}
+                        ariaPressed={isSelected}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
                             selectTemplate(tpl);
                           }
                         }}
-                        className={`group relative cursor-pointer overflow-hidden rounded-2xl border bg-white/[0.025] backdrop-blur-md transition-all duration-200 hover:-translate-y-1 ${
-                          isSelected
-                            ? "border-indigo-400/75 shadow-[0_18px_44px_-14px_rgba(129,140,248,0.5)]"
-                            : "border-white/[0.08] hover:border-indigo-300/45 hover:shadow-[0_20px_44px_-16px_rgba(129,140,248,0.34)]"
-                        }`}
+                        className="ca-card prism-preset-card group relative flex cursor-pointer flex-col justify-between rounded-[26px] p-5 transition-[box-shadow]"
                       >
-                        <div className={`relative h-32 overflow-hidden bg-gradient-to-br ${tpl.gradient} p-3.5 flex flex-col justify-between`}>
-                          <div className="pointer-events-none absolute -right-5 -top-5 h-24 w-24 rounded-full bg-indigo-300/18 blur-xl transition duration-500 group-hover:scale-125" />
-                          <div className="pointer-events-none absolute right-4 bottom-2 h-14 w-14 rotate-12 rounded-xl border border-white/[0.1] transition duration-500 group-hover:rotate-45" />
-
-                          <div className="relative z-10 flex items-center justify-between">
-                            <span className="rounded-full border border-white/15 bg-black/35 px-2.5 py-0.5 text-[10px] font-medium text-slate-200 backdrop-blur-md">
-                              {tpl.badge}
-                            </span>
-                            <span className="sheen-btn rounded-full bg-gradient-to-r from-teal-300 to-indigo-300 px-2.5 py-0.5 text-[10px] font-semibold text-slate-950 opacity-0 shadow-md transition group-hover:opacity-100">
-                              Use Template
-                            </span>
-                          </div>
-
-                          <div className="relative z-10 flex items-center gap-2.5">
-                            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/15 bg-black/35 text-indigo-200 backdrop-blur-md transition duration-300 group-hover:scale-105">
-                              <RenderTemplateIcon icon={tpl.icon} className="h-4 w-4" />
-                            </div>
-                            <span className="text-[11px] font-medium text-slate-300/90">
-                              {tpl.category}
-                            </span>
-                          </div>
+                        {/* Inner clipped preview image / gradient layer so .ca-card preserves 3D depth */}
+                        <div
+                          aria-hidden="true"
+                          style={hasPreview ? undefined : { background: cardGradient }}
+                          className={`pointer-events-none absolute inset-0 overflow-hidden rounded-[26px] border ${isSelected
+                            ? "border-[#4f46e5] shadow-[0_22px_50px_-14px_rgba(79,70,229,0.35)]"
+                            : "border-[var(--line)] shadow-[var(--shadow-glass)]"
+                            }`}
+                        >
+                          {tpl.previewUrl && (
+                            <>
+                              <img
+                                src={tpl.previewUrl}
+                                alt=""
+                                loading="lazy"
+                                className="h-full w-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
+                              />
+                              <div className="absolute inset-0 bg-gradient-to-t from-slate-950/92 via-slate-950/45 to-slate-950/15" />
+                            </>
+                          )}
                         </div>
 
-                        <div className="p-4">
-                          <div className="flex items-center justify-between gap-2">
-                            <h4 className="font-semibold text-sm text-slate-100 transition group-hover:text-indigo-200">
-                              {tpl.title}
-                            </h4>
-                            <span className="text-[11px] text-slate-500 transition group-hover:text-indigo-300">
-                              {tpl.presetConfig?.aspectRatio || "Image"}
-                            </span>
+                        {/* Top Tag Pill (translateZ 40px) */}
+                        <div className="relative z-20 flex items-center justify-between gap-2 [transform-style:preserve-3d]">
+                          <span
+                            className={`ca-tag inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold shadow-xs ${hasPreview
+                              ? "border-white/20 bg-slate-950/70 text-white backdrop-blur-md"
+                              : "border-[var(--line)] bg-[var(--surface-strong)] text-[var(--ink)]"
+                              }`}
+                          >
+                            <RenderTemplateIcon
+                              icon={tpl.icon}
+                              className={`h-3 w-3 ${hasPreview ? "text-indigo-300" : "text-[var(--violet)]"}`}
+                            />
+                            <span>{tpl.badge}</span>
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${hasPreview
+                              ? "border border-white/15 bg-slate-950/70 text-white/90 backdrop-blur-md"
+                              : "bg-[var(--surface-strong)] text-[var(--muted)]"
+                              }`}
+                          >
+                            {tpl.presetConfig?.aspectRatio || "Image"}
+                          </span>
+                        </div>
+
+                        {/* Title & Description (translateZ 50px) */}
+                        <div className="relative z-20 mt-auto [transform-style:preserve-3d]">
+                          <div
+                            className={`text-[10px] font-semibold uppercase tracking-wider ${hasPreview ? "text-indigo-200" : "text-[var(--violet)]"
+                              }`}
+                          >
+                            {tpl.category}
                           </div>
-                          <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-400">
+                          <h4
+                            className={`ca-title font-display mt-1 text-base font-bold leading-snug ${hasPreview ? "text-white drop-shadow-sm" : "text-[var(--ink)]"
+                              }`}
+                          >
+                            {tpl.title}
+                          </h4>
+                          <p
+                            className={`ca-desc mt-1.5 line-clamp-2 text-xs leading-relaxed ${hasPreview ? "text-white/80" : "text-[var(--muted)]"
+                              }`}
+                          >
                             {tpl.description}
                           </p>
+                          <div className="mt-3 flex items-center justify-between">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[#4f46e5] px-3 py-1 text-[10px] font-semibold text-white shadow-sm transition group-hover:bg-[#4338ca]">
+                              {isSelected ? "Selected ✓" : "Use Template →"}
+                            </span>
+                          </div>
                         </div>
-                      </div>
+
+                        {!hasPreview && <span className="ca-orb" aria-hidden="true" />}
+                      </Tilt3DPresetCard>
                     );
                   })}
                 </div>
               </section>
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-6 px-4 py-6">
+            <div className="mx-auto max-w-3xl space-y-6 px-3 py-4 sm:px-4 sm:py-6">
               {turns.map((t, i) => {
                 const mediaAtt = t.attachment ?? (t.imageUrl ? { url: t.imageUrl, kind: "image" as const } : undefined);
                 return (
                   <div key={t.key} className="animate-fade-up space-y-3">
-                    <div className="ml-auto w-fit max-w-[85%] rounded-2xl border border-white/10 bg-gradient-to-br from-indigo-500/20 via-sky-500/10 to-teal-500/15 px-4 py-2.5 backdrop-blur-md">
+                    <div className="ml-auto w-fit max-w-[85%] rounded-2xl border border-[#4f46e5]/25 bg-[#4f46e5]/10 px-4 py-2.5 text-[var(--ink)] shadow-xs backdrop-blur-md">
                       {mediaAtt?.kind === "image" && (
                         <img
                           src={mediaAtt.url}
                           alt="reference"
-                          className="mb-2 max-h-40 rounded-xl ring-1 ring-white/15"
+                          className="mb-2 max-h-40 rounded-xl ring-1 ring-[var(--line)]"
                         />
                       )}
                       {mediaAtt?.kind === "video" && (
@@ -1558,7 +1902,7 @@ export default function Home() {
                           src={mediaAtt.url}
                           controls
                           playsInline
-                          className="mb-2 max-h-44 rounded-xl ring-1 ring-white/15"
+                          className="mb-2 max-h-44 rounded-xl ring-1 ring-[var(--line)]"
                         />
                       )}
                       {mediaAtt?.kind === "url" && (
@@ -1566,18 +1910,19 @@ export default function Home() {
                           href={mediaAtt.url}
                           target="_blank"
                           rel="noreferrer"
-                          className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-sky-400/25 bg-sky-400/10 px-2.5 py-1 text-xs text-sky-200 hover:bg-sky-400/20"
+                          className="mb-2 inline-flex items-center gap-1.5 rounded-lg border border-[#4f46e5]/30 bg-[#4f46e5]/10 px-2.5 py-1 text-xs font-medium text-[var(--violet)] hover:bg-[#4f46e5]/18"
                         >
                           <LinkIcon className="h-3 w-3" />
-                          <span className="max-w-[260px] truncate">{mediaAtt.url}</span>
+                          <span className="max-w-full truncate sm:max-w-[260px]">{mediaAtt.url}</span>
                         </a>
                       )}
-                      <p className="whitespace-pre-wrap text-sm sm:text-[15px]">{t.prompt}</p>
+                      <p className="break-words whitespace-pre-wrap text-sm sm:text-[15px]">{t.prompt}</p>
                     </div>
                     {t.workflowRun && (
                       <WorkflowStepTracker
                         run={t.workflowRun}
                         clarification={t.clarification}
+                        themeMode={theme}
                         interactive={i === turns.length - 1 && !busy}
                         busy={busy}
                         onSubmitClarification={(answers) => handleSubmitClarification(t, answers)}
@@ -1587,6 +1932,7 @@ export default function Home() {
                     )}
                     <AgentTurn
                       turn={t}
+                      themeMode={theme}
                       interactive={i === turns.length - 1 && !busy}
                       activeStream={i === turns.length - 1 && busy}
                       onAnswer={(req, answer) => {
@@ -1599,6 +1945,9 @@ export default function Home() {
                           answer,
                           projectId: chatId,
                           turnKey: t.key,
+                          runId: t.workflowRun?.id,
+                          model,
+                          videoModel,
                         });
                       }}
                       onRetry={() => {
@@ -1626,7 +1975,7 @@ export default function Home() {
         </main>
 
         {turns.length > 0 && (
-          <footer className="border-t border-white/[0.06] bg-[#07080d]/70 p-3 backdrop-blur-xl">
+          <footer className="prism-glass sticky bottom-0 z-20 border-x-0 border-b-0 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))]">
             {chatBoxForm(false)}
           </footer>
         )}
@@ -1666,18 +2015,74 @@ export default function Home() {
         onClose={() => setLibraryModalOpen(false)}
         onSelectTemplate={(tpl) => selectTemplate(tpl)}
       />
+
+      {authModalOpen && (
+        <AuthModal
+          open={authModalOpen}
+          reason={authReason}
+          pendingPrompt={pendingCreate?.text || prompt}
+          initialError={authError}
+          onClose={() => {
+            setAuthModalOpen(false);
+            setPendingCreate(null);
+          }}
+          onSuccess={(user) => {
+            clearRecentsState();
+            setRemoteConversations([]);
+            setAuthUser(user);
+            setAuthModalOpen(false);
+            setAuthError(null);
+            if (pendingCreate) {
+              const next = pendingCreate;
+              setPendingCreate(null);
+              setStoredActiveChatId(undefined);
+              send(next.text, next.baseTurnsList, next.overrideAttachment, {
+                ...next.extraOptions,
+                bypassAuthCheck: true,
+                overrideAuthUser: user,
+              });
+            } else {
+              performNewChat();
+            }
+            void loadFromSupabase();
+            fetch("/api/conversations")
+              .then((res) => (res.ok ? res.json() : null))
+              .then((convData) => {
+                if (Array.isArray(convData?.conversations)) {
+                  setRemoteConversations(convData.conversations);
+                }
+              })
+              .catch(() => { });
+          }}
+        />
+      )}
+
+      <BuyCreditsModal
+        open={Boolean(authUser && buyCreditsOpen)}
+        currentCredits={authUser?.credits ?? 0}
+        onClose={() => setBuyCreditsOpen(false)}
+        onPaymentVerified={(newBalance, added, packageName) => {
+          setAuthUser((prev) => (prev ? { ...prev, credits: newBalance } : prev));
+          setPaymentNotice({
+            tone: "success",
+            text: `Payment successful! +${added} credits added (${packageName || "Razorpay"}).`,
+          });
+        }}
+      />
     </div>
   );
 }
 
 function AgentTurn({
   turn,
+  themeMode,
   interactive,
   activeStream,
   onAnswer,
   onRetry,
 }: {
   turn: Turn;
+  themeMode: "light" | "dark";
   interactive: boolean;
   activeStream: boolean;
   onAnswer: (req: AgentInputRequest, answer: AgentAnswer) => void;
@@ -1701,7 +2106,14 @@ function AgentTurn({
 
   return (
     <div className="space-y-3">
-      {s?.text && <p className="whitespace-pre-wrap text-slate-200">{s.text}</p>}
+      {s?.text && (
+        <OpenUIAgentMessage
+          text={s.text}
+          themeMode={themeMode}
+          isStreaming={activeStream}
+          hasInteractiveQuestions={pendingInputs.length > 0}
+        />
+      )}
 
       {running.map((o) => {
         const pct = o.progress?.total
@@ -1710,33 +2122,37 @@ function AgentTurn({
         return (
           <div
             key={o.id}
-            className="space-y-2 rounded-2xl border border-teal-400/20 bg-white/[0.03] p-3.5 text-sm backdrop-blur-md"
+            className="prism-glass space-y-2.5 rounded-3xl p-4 text-sm"
           >
             <div className="flex items-center gap-3">
               <Spinner />
-              <span className="font-medium text-slate-100">
+              <span className="font-semibold text-[var(--ink)]">
                 {o.progress?.message || `Running ${o.name}…`}
               </span>
-              <span className="ml-auto rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] text-teal-200">
+              <span className="ml-auto rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--violet)]">
                 {pct !== null ? `${pct}%` : o.status === "queued" ? "Queued" : "In progress"}
               </span>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
               {pct !== null ? (
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-teal-300 via-sky-300 to-indigo-300 transition-all duration-300"
+                  className="h-full rounded-full bg-gradient-to-r from-[#4f46e5] to-[#6366f1] transition-all duration-300"
                   style={{ width: `${pct}%` }}
                 />
               ) : (
-                <div className="h-full w-1/3 animate-pulse rounded-full bg-gradient-to-r from-teal-300/70 to-indigo-300/70" />
+                <div className="h-full w-1/3 animate-pulse rounded-full bg-gradient-to-r from-[#4f46e5] to-[#6366f1]" />
               )}
             </div>
+            <div className="prism-skeleton h-40 w-full rounded-2xl border border-[var(--line)]" />
           </div>
         );
       })}
       {working && running.length === 0 && (
-        <div className="flex items-center gap-2 text-sm text-slate-400">
-          <Spinner /> {s ? (s.activity ? `${s.activity}…` : "Thinking…") : "Starting…"}
+        <div className="prism-glass space-y-3 rounded-3xl p-4">
+          <div className="flex items-center gap-2 text-sm font-medium text-[var(--muted)]">
+            <Spinner /> {s ? (s.activity ? `${s.activity}…` : "Thinking…") : "Starting…"}
+          </div>
+          <div className="prism-skeleton h-32 w-full rounded-2xl border border-[var(--line)]" />
         </div>
       )}
 
@@ -1751,20 +2167,28 @@ function AgentTurn({
       )}
 
       {failedOps.map((o) => (
-        <p key={o.id} className="text-sm text-amber-300">⚠ {o.name} failed. You can ask the agent to try again.</p>
+        <OpenUICallout
+          key={o.id}
+          variant="warning"
+          title={`Operation failed (${o.name})`}
+          description="You can ask the agent to try again."
+          themeMode={themeMode}
+        />
       ))}
 
       {pendingInputs.map((req) => (
-        <InputCard key={req.id} req={req} disabled={!interactive} onAnswer={(a) => onAnswer(req, a)} />
+        <InputCard key={req.id} req={req} themeMode={themeMode} disabled={!interactive} onAnswer={(a) => onAnswer(req, a)} />
       ))}
 
       {errorMsg && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-sm text-rose-200">
-          <span>{errorMsg}</span>
-          {interactive && (
-            <button onClick={onRetry} className="shrink-0 rounded-lg border border-rose-400/40 px-3 py-1 hover:bg-rose-500/20">Retry</button>
-          )}
-        </div>
+        <OpenUICallout
+          variant="danger"
+          title="Generation could not finish"
+          description={errorMsg}
+          themeMode={themeMode}
+          actionLabel={interactive ? "Retry" : undefined}
+          onAction={interactive ? onRetry : undefined}
+        />
       )}
     </div>
   );
@@ -1773,7 +2197,7 @@ function AgentTurn({
 function Media({ url, mime, mediaType }: { url: string; mime: string; mediaType: string | null }) {
   const [downloading, setDownloading] = useState(false);
   const kind = mediaType ?? mime.split("/")[0];
-  const box = "group overflow-hidden rounded-2xl border border-white/10 bg-white/[0.03] backdrop-blur-md transition hover:border-teal-300/40 hover:shadow-[0_18px_40px_-14px_rgba(45,212,191,0.3)]";
+  const box = "animate-spring-pop prism-glass group overflow-hidden rounded-[26px] transition hover:-translate-y-0.5 hover:border-[#4f46e5]/45";
 
   async function handleDownload() {
     if (downloading) return;
@@ -1803,15 +2227,15 @@ function Media({ url, mime, mediaType }: { url: string; mime: string; mediaType:
   }
 
   const actionsBar = (
-    <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
-      <a href={url} target="_blank" rel="noreferrer" className="text-slate-400 transition hover:text-teal-200">
+    <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] px-3.5 py-2.5 text-xs">
+      <a href={url} target="_blank" rel="noreferrer" className="font-medium text-[var(--muted)] transition hover:text-[var(--violet)]">
         Open ↗
       </a>
       <button
         type="button"
         onClick={handleDownload}
         disabled={downloading}
-        className="inline-flex items-center gap-1.5 rounded-full border border-teal-400/35 bg-teal-400/12 px-3 py-1 font-medium text-teal-200 transition hover:border-teal-300/60 hover:bg-teal-300 hover:text-slate-950 disabled:opacity-50"
+        className="inline-flex items-center gap-1.5 rounded-full bg-[#4f46e5] px-3 py-1 font-semibold text-white shadow-xs transition hover:-translate-y-0.5 hover:bg-[#4338ca] disabled:opacity-50"
       >
         <DownloadIcon className="h-3.5 w-3.5" />
         <span>{downloading ? "Downloading…" : "Download"}</span>
@@ -1832,43 +2256,41 @@ function Media({ url, mime, mediaType }: { url: string; mime: string; mediaType:
   return <div className={box}>{actionsBar}</div>;
 }
 
-function InputCard({ req, disabled, onAnswer }: { req: AgentInputRequest; disabled: boolean; onAnswer: (a: AgentAnswer) => void }) {
+function InputCard({ req, themeMode, disabled, onAnswer }: { req: AgentInputRequest; themeMode: "light" | "dark"; disabled: boolean; onAnswer: (a: AgentAnswer) => void }) {
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [texts, setTexts] = useState<Record<string, string>>({});
 
   if (req.kind === "approval") {
     return (
-      <div className="openui-scope">
-        <ThemeProvider mode="dark" darkTheme={openuiAtelierTheme} cssSelector=".openui-scope">
-          <Card variant="card" width="full">
-            <CardHeader
-              title="Approval Required"
-              subtitle={req.prompt}
-              actions={[
-                <Tag key="badge" text="OpenUI" variant="info" size="sm" />,
-              ]}
-            />
-            <Buttons variant="horizontal">
-              <Button
-                variant="primary"
-                size="small"
-                disabled={disabled}
-                onClick={() => onAnswer({ kind: "approval", decision: "approve" })}
-              >
-                Approve
-              </Button>
-              <Button
-                variant="secondary"
-                size="small"
-                disabled={disabled}
-                onClick={() => onAnswer({ kind: "approval", decision: "reject" })}
-              >
-                Reject
-              </Button>
-            </Buttons>
-          </Card>
-        </ThemeProvider>
-      </div>
+      <OpenUIScope themeMode={themeMode}>
+        <Card variant="card" width="full">
+          <CardHeader
+            title="Approval Required"
+            subtitle={req.prompt}
+            actions={[
+              <Tag key="badge" text="OpenUI" variant="info" size="sm" />,
+            ]}
+          />
+          <Buttons variant="horizontal">
+            <Button
+              variant="primary"
+              size="small"
+              disabled={disabled}
+              onClick={() => onAnswer({ kind: "approval", decision: "approve" })}
+            >
+              Approve
+            </Button>
+            <Button
+              variant="secondary"
+              size="small"
+              disabled={disabled}
+              onClick={() => onAnswer({ kind: "approval", decision: "reject" })}
+            >
+              Reject
+            </Button>
+          </Buttons>
+        </Card>
+      </OpenUIScope>
     );
   }
 
@@ -1884,89 +2306,87 @@ function InputCard({ req, disabled, onAnswer }: { req: AgentInputRequest; disabl
   );
 
   return (
-    <div className="openui-scope">
-      <ThemeProvider mode="dark" darkTheme={openuiAtelierTheme} cssSelector=".openui-scope">
-        <Card variant="card" width="full">
-          <CardHeader
-            title="Agent Question"
-            subtitle={req.prompt || "Select an option or enter your details to continue"}
-            actions={[
-              <Tag key="badge" text="OpenUI" variant="info" size="sm" />,
-            ]}
-          />
-          <div className="mt-3 space-y-4">
-            {req.questions.map((q) => (
-              <FormControl key={q.id}>
-                <Label required>{q.text}</Label>
-                {q.options.length > 0 && (
-                  q.multiple ? (
-                    <CheckBoxGroup variant="card">
-                      {q.options.map((o) => (
-                        <CheckBoxItem
-                          key={o.id}
-                          name={`${q.id}-${o.id}`}
-                          value={o.id}
-                          label={o.label}
-                          description={o.description ?? ""}
-                          checked={picked[q.id]?.includes(o.id) ?? false}
-                          disabled={disabled}
-                          onChange={(checked) => toggleMulti(q.id, o.id, checked)}
-                        />
-                      ))}
-                    </CheckBoxGroup>
-                  ) : (
-                    <RadioGroup
-                      variant="card"
-                      value={picked[q.id]?.[0] ?? ""}
-                      disabled={disabled}
-                      onValueChange={(val) => setPicked((p) => ({ ...p, [q.id]: [val] }))}
-                    >
-                      {q.options.map((o) => (
-                        <RadioItem
-                          key={o.id}
-                          value={o.id}
-                          label={o.label}
-                          description={o.description ?? ""}
-                          disabled={disabled}
-                        />
-                      ))}
-                    </RadioGroup>
-                  )
-                )}
-                {q.allow_text && (
-                  <Input
+    <OpenUIScope themeMode={themeMode}>
+      <Card variant="card" width="full">
+        <CardHeader
+          title="Agent Question"
+          subtitle={req.prompt || "Select an option or enter your details to continue"}
+          actions={[
+            <Tag key="badge" text="OpenUI" variant="info" size="sm" />,
+          ]}
+        />
+        <div className="mt-3 space-y-4">
+          {req.questions.map((q) => (
+            <FormControl key={q.id}>
+              <Label required>{q.text}</Label>
+              {q.options.length > 0 && (
+                q.multiple ? (
+                  <CheckBoxGroup variant="card">
+                    {q.options.map((o) => (
+                      <CheckBoxItem
+                        key={o.id}
+                        name={`${q.id}-${o.id}`}
+                        value={o.id}
+                        label={o.label}
+                        description={o.description ?? ""}
+                        checked={picked[q.id]?.includes(o.id) ?? false}
+                        disabled={disabled}
+                        onChange={(checked) => toggleMulti(q.id, o.id, checked)}
+                      />
+                    ))}
+                  </CheckBoxGroup>
+                ) : (
+                  <RadioGroup
+                    variant="card"
+                    value={picked[q.id]?.[0] ?? ""}
                     disabled={disabled}
-                    value={texts[q.id] ?? ""}
-                    maxLength={2000}
-                    placeholder="Or type your own answer"
-                    onChange={(e) => setTexts((t) => ({ ...t, [q.id]: e.target.value }))}
-                  />
-                )}
-              </FormControl>
-            ))}
-            <Buttons variant="horizontal">
-              <Button
-                variant="primary"
-                size="small"
-                disabled={disabled || !complete}
-                onClick={() =>
-                  onAnswer({
-                    kind: "answers",
-                    answers: req.questions.map((q) => ({
-                      question_id: q.id,
-                      selected_option_ids: picked[q.id] ?? [],
-                      ...(q.allow_text && texts[q.id]?.trim() ? { text: texts[q.id].trim() } : {}),
-                    })),
-                  })
-                }
-              >
-                Continue
-              </Button>
-            </Buttons>
-          </div>
-        </Card>
-      </ThemeProvider>
-    </div>
+                    onValueChange={(val) => setPicked((p) => ({ ...p, [q.id]: [val] }))}
+                  >
+                    {q.options.map((o) => (
+                      <RadioItem
+                        key={o.id}
+                        value={o.id}
+                        label={o.label}
+                        description={o.description ?? ""}
+                        disabled={disabled}
+                      />
+                    ))}
+                  </RadioGroup>
+                )
+              )}
+              {q.allow_text && (
+                <Input
+                  disabled={disabled}
+                  value={texts[q.id] ?? ""}
+                  maxLength={2000}
+                  placeholder="Or type your own answer"
+                  onChange={(e) => setTexts((t) => ({ ...t, [q.id]: e.target.value }))}
+                />
+              )}
+            </FormControl>
+          ))}
+          <Buttons variant="horizontal">
+            <Button
+              variant="primary"
+              size="small"
+              disabled={disabled || !complete}
+              onClick={() =>
+                onAnswer({
+                  kind: "answers",
+                  answers: req.questions.map((q) => ({
+                    question_id: q.id,
+                    selected_option_ids: picked[q.id] ?? [],
+                    ...(q.allow_text && texts[q.id]?.trim() ? { text: texts[q.id].trim() } : {}),
+                  })),
+                })
+              }
+            >
+              Continue
+            </Button>
+          </Buttons>
+        </div>
+      </Card>
+    </OpenUIScope>
   );
 }
 
@@ -2080,10 +2500,10 @@ function ModelSelector({
   };
 
   const tierTone = (tier: string) => {
-    if (tier === "Fast") return "border-teal-400/30 bg-teal-400/12 text-teal-200";
-    if (tier === "Balanced" || tier === "Smooth") return "border-sky-400/30 bg-sky-400/12 text-sky-200";
-    if (tier === "Best" || tier === "Cinematic") return "border-indigo-400/35 bg-indigo-400/15 text-indigo-200";
-    return "border-rose-400/30 bg-rose-400/12 text-rose-200";
+    if (tier === "Fast") return "border-emerald-500/35 bg-emerald-500/10 text-[var(--ink)]";
+    if (tier === "Balanced" || tier === "Smooth") return "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)]";
+    if (tier === "Best" || tier === "Cinematic") return "border-[#4f46e5]/35 bg-[#4f46e5]/12 text-[var(--ink)]";
+    return "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)]";
   };
 
   const activeKind = selectedVideo && !selectedImage ? "Video" : selectedImage ? "Image" : null;
@@ -2104,24 +2524,21 @@ function ModelSelector({
         aria-expanded={open}
         aria-haspopup="listbox"
         title="Select image or video model"
-        className={`group flex items-center gap-2 rounded-full border backdrop-blur-xl transition-all duration-200 ${
-          compact ? "h-8 px-2.5 text-[11px]" : "h-9 px-3 text-xs sm:text-sm"
-        } ${
-          open
-            ? "border-teal-400/60 bg-white/[0.09] text-white shadow-[0_0_24px_-6px_rgba(45,212,191,0.55)]"
-            : "border-white/12 bg-white/[0.04] text-slate-200 hover:-translate-y-0.5 hover:border-teal-300/40 hover:bg-white/[0.08] hover:text-white"
-        }`}
+        className={`group flex items-center gap-1.5 rounded-full border backdrop-blur-xl transition-all duration-200 sm:gap-2 ${compact ? "h-8 px-2.5 text-[11px]" : "h-8 px-2.5 text-xs sm:h-9 sm:px-3 sm:text-sm"
+          } ${open
+            ? "border-[#4f46e5] bg-[var(--surface-strong)] text-[var(--ink)] shadow-md"
+            : "border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:-translate-y-0.5 hover:border-[#4f46e5]/45"
+          }`}
       >
         <span
-          className={`h-2 w-2 rounded-full ${
-            activeKind === "Video"
-              ? "bg-indigo-300 shadow-[0_0_8px_rgba(129,140,248,0.8)]"
-              : "bg-teal-300 shadow-[0_0_8px_rgba(45,212,191,0.8)]"
-          }`}
+          className={`h-2 w-2 shrink-0 rounded-full ${activeKind === "Video"
+            ? "bg-slate-400 shadow-[0_0_6px_rgba(148,163,184,0.6)]"
+            : "bg-[#4f46e5] shadow-[0_0_6px_rgba(79,70,229,0.55)]"
+            }`}
         />
-        <span className="max-w-[170px] truncate font-medium sm:max-w-none">{activeName}</span>
+        <span className="max-w-[105px] truncate font-medium min-[420px]:max-w-[140px] sm:max-w-none">{activeName}</span>
         {activeKind && (
-          <span className="hidden rounded-full bg-white/[0.08] px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-slate-300 sm:inline">
+          <span className="hidden rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[var(--muted)] sm:inline">
             {activeKind}
           </span>
         )}
@@ -2130,7 +2547,7 @@ function ModelSelector({
           fill="none"
           stroke="currentColor"
           strokeWidth="1.8"
-          className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-200 ${open ? "rotate-180 text-teal-300" : ""}`}
+          className={`h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform duration-200 ${open ? "rotate-180 text-[var(--violet)]" : ""}`}
         >
           <path d="m5 7.5 5 5 5-5" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
@@ -2140,30 +2557,29 @@ function ModelSelector({
         <div
           role="listbox"
           aria-label="Image and video models"
-          className={`studio-scroll absolute right-0 z-50 max-h-[70vh] w-80 overflow-y-auto rounded-2xl border border-white/14 bg-[#0b0e18]/95 p-2 shadow-[0_24px_64px_-12px_rgba(0,0,0,0.88),0_0_32px_-12px_rgba(45,212,191,0.3)] backdrop-blur-2xl ${
-            direction === "up" ? "animate-pop-in bottom-10" : "animate-pop-down top-11"
-          }`}
+          className={`prism-glass-strong studio-scroll z-50 max-h-[70vh] overflow-y-auto rounded-2xl p-2 ${direction === "up"
+            ? "animate-pop-in absolute left-0 bottom-10 w-[min(20rem,calc(100vw-2.5rem))] sm:left-auto sm:right-0"
+            : "animate-pop-down absolute left-0 top-10 w-[min(20rem,calc(100vw-2.5rem))] sm:left-auto sm:right-0 sm:top-11 sm:w-80"
+            }`}
         >
-          <div className="mb-2 grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-white/[0.03] p-1">
+          <div className="mb-2 grid grid-cols-2 gap-1 rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] p-1">
             <button
               type="button"
               onClick={() => setTab("image")}
-              className={`rounded-lg py-1 text-xs font-medium transition ${
-                tab === "image"
-                  ? "bg-teal-400/20 text-teal-100 ring-1 ring-teal-300/40"
-                  : "text-slate-400 hover:text-white"
-              }`}
+              className={`rounded-lg py-1 text-xs font-semibold transition ${tab === "image"
+                ? "bg-[#4f46e5] text-white shadow-xs"
+                : "text-[var(--muted)] hover:text-[var(--ink)]"
+                }`}
             >
               Image Model
             </button>
             <button
               type="button"
               onClick={() => setTab("video")}
-              className={`rounded-lg py-1 text-xs font-medium transition ${
-                tab === "video"
-                  ? "bg-indigo-400/20 text-indigo-100 ring-1 ring-indigo-300/40"
-                  : "text-slate-400 hover:text-white"
-              }`}
+              className={`rounded-lg py-1 text-xs font-semibold transition ${tab === "video"
+                ? "bg-[var(--ink)] text-[var(--bg)] shadow-xs"
+                : "text-[var(--muted)] hover:text-[var(--ink)]"
+                }`}
             >
               Video Model
             </button>
@@ -2174,6 +2590,7 @@ function ModelSelector({
               {IMAGE_MODELS.map((m) => {
                 const active = m.id === selectedImage?.id;
                 const { tier, name } = splitLabel(m.label);
+                const rate = resolveModelCreditRate(m.id, "image");
                 return (
                   <button
                     key={m.id}
@@ -2184,11 +2601,10 @@ function ModelSelector({
                       onImageChange(m.id);
                       setOpen(false);
                     }}
-                    className={`group/opt flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all duration-150 ${
-                      active
-                        ? "bg-gradient-to-r from-teal-400/18 via-sky-400/12 to-indigo-400/15 text-white ring-1 ring-teal-300/40"
-                        : "text-slate-300 hover:translate-x-0.5 hover:bg-white/[0.06] hover:text-white"
-                    }`}
+                    className={`group/opt flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all duration-150 ${active
+                      ? "bg-[#4f46e5]/12 text-[var(--ink)] ring-1 ring-[#4f46e5]/45"
+                      : "text-[var(--ink)] hover:translate-x-0.5 hover:bg-[var(--surface-subtle)]"
+                      }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
@@ -2197,16 +2613,16 @@ function ModelSelector({
                           {tier}
                         </span>
                       </div>
-                      <div className="mt-0.5 truncate text-[10px] text-slate-400">
-                        Edit engine: {m.edit}
+                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] text-[var(--muted)]">
+                        <span className="truncate">Edit: {m.edit}</span>
+                        <span className="shrink-0 font-semibold text-[var(--violet)]">{rate.rateLabel}</span>
                       </div>
                     </div>
                     <span
-                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] transition ${
-                        active
-                          ? "bg-teal-300 text-slate-950 font-bold"
-                          : "border border-white/10 text-transparent group-hover/opt:border-white/25"
-                      }`}
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] transition ${active
+                        ? "bg-[#4f46e5] text-white font-bold"
+                        : "border border-[var(--line)] text-transparent group-hover/opt:border-[#4f46e5]/45"
+                        }`}
                     >
                       ✓
                     </span>
@@ -2219,6 +2635,7 @@ function ModelSelector({
               {VIDEO_MODELS.map((m) => {
                 const active = m.id === selectedVideo?.id;
                 const { tier, name } = splitLabel(m.label);
+                const rate = resolveModelCreditRate(m.id, "video");
                 return (
                   <button
                     key={m.id}
@@ -2229,11 +2646,10 @@ function ModelSelector({
                       onVideoChange(m.id);
                       setOpen(false);
                     }}
-                    className={`group/opt flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all duration-150 ${
-                      active
-                        ? "bg-gradient-to-r from-indigo-400/20 via-sky-400/12 to-teal-400/15 text-white ring-1 ring-indigo-300/40"
-                        : "text-slate-300 hover:translate-x-0.5 hover:bg-white/[0.06] hover:text-white"
-                    }`}
+                    className={`group/opt flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left transition-all duration-150 ${active
+                      ? "bg-[#4f46e5]/12 text-[var(--ink)] ring-1 ring-[#4f46e5]/45"
+                      : "text-[var(--ink)] hover:translate-x-0.5 hover:bg-[var(--surface-subtle)]"
+                      }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
@@ -2242,14 +2658,16 @@ function ModelSelector({
                           {tier}
                         </span>
                       </div>
-                      <div className="mt-0.5 truncate text-[10px] text-slate-400">{m.id}</div>
+                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] text-[var(--muted)]">
+                        <span className="truncate">{m.id}</span>
+                        <span className="shrink-0 font-semibold text-[var(--violet)]">{rate.rateLabel}</span>
+                      </div>
                     </div>
                     <span
-                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] transition ${
-                        active
-                          ? "bg-indigo-300 text-slate-950 font-bold"
-                          : "border border-white/10 text-transparent group-hover/opt:border-white/25"
-                      }`}
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] transition ${active
+                        ? "bg-[#4f46e5] text-white font-bold"
+                        : "border border-[var(--line)] text-transparent group-hover/opt:border-[#4f46e5]/45"
+                        }`}
                     >
                       ✓
                     </span>
@@ -2314,12 +2732,11 @@ function AnimatedPlaceholder({ sentences }: { sentences: readonly string[] }) {
   return (
     <div
       aria-hidden="true"
-      className={`pointer-events-none absolute inset-0 overflow-hidden px-2 py-1 text-sm text-slate-500 transition-all duration-300 sm:text-[15px] ${
-        state.phase === "fading" ? "opacity-0 -translate-y-1" : "opacity-100 translate-y-0"
-      }`}
+      className={`pointer-events-none absolute inset-0 overflow-hidden px-2 py-1 text-sm text-[var(--muted)] transition-all duration-300 sm:text-[15px] ${state.phase === "fading" ? "opacity-0 -translate-y-1" : "opacity-100 translate-y-0"
+        }`}
     >
       <span>{text}</span>
-      <span className="ml-0.5 inline-block h-[1.05em] w-[1.5px] translate-y-[2px] animate-pulse rounded-full bg-teal-300/75" />
+      <span className="ml-0.5 inline-block h-[1.05em] w-[1.5px] translate-y-[2px] animate-pulse rounded-full bg-[var(--violet)]" />
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import type { AgentArtifact, AgentInputRequest, AgentMessage, AgentOperation } from "@fal-ai/client";
+import { getSessionFromCookies, getUserOwnedConversationIds } from "@/lib/auth";
 import { fal, type Snapshot } from "@/lib/fal";
 import type { StoredTurn } from "@/lib/catalog";
 
@@ -6,10 +7,21 @@ export async function GET(
   _req: Request,
   context: { params: Promise<{ id: string }> },
 ) {
+  const session = await getSessionFromCookies();
+  if (!session) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
   const { id } = await context.params;
   if (!process.env.FAL_KEY?.trim()) {
     return Response.json({ error: "Server is missing FAL_KEY." }, { status: 500 });
   }
+
+  const ownedConvIds = await getUserOwnedConversationIds(session.id);
+  if (!ownedConvIds.has(id)) {
+    return Response.json({ error: "Conversation not found." }, { status: 404 });
+  }
+
   try {
     const page = await fal.agent.conversations.items.list(id, { limit: 100 });
     const items = [...page.data].sort((a, b) => a.sequence_number - b.sequence_number);

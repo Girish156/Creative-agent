@@ -1,0 +1,19 @@
+import { getSessionFromCookies, getUserCreditsBalance } from "@/lib/auth";
+
+export async function GET() {
+  const session = await getSessionFromCookies();
+  if (!session) {
+    return Response.json({ user: null });
+  }
+
+  const credits = await getUserCreditsBalance(session.id, session.email);
+  return Response.json({
+    user: {
+      id: session.id,
+      email: session.email,
+      name: session.name,
+      provider: session.provider,
+      credits,
+    },
+  });
+}
