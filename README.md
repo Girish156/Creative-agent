@@ -15,11 +15,11 @@ Users describe what they want in natural language (or pick a curated visual temp
 
 3. **Structured Workflow Step Tracker + Single-Step Revision**: Tracks multi-step execution (*Confirm Brief -> Visual Plan -> Generate Media -> Save Asset*) in Postgres and lets users revise/regenerate a single step without restarting the whole chat.
 
-4. **Selectable Creative Skills (Rules Mode) & Curated Image Templates (`agent_skills`, `agent_templates`)**:
+4. **Selectable Creative Skills (Rules Mode) & Curated Templates (`agent_skills`, `agent_templates`)**:
    - **Skills**: Selectable creative rule sets (`Performance Video Ad`, `Cinematic Story Director`, `Authentic UGC Creator`, `Luxury E-Commerce Studio`, `Brand & Typography Designer`, `Continuity & Subject Lock`, `Visual Explainer & Diagram`, `Social Scroll-Stopper`) that attach cleanly in chat without auto-filling or altering your prompt, enforcing their domain rules, system instructions, and workflow stages (`app/components/SkillPickerModal.tsx`, `app/api/skills/route.ts`).
-   - **Image Templates**: 12 categorized image presets with preview thumbnails, inline `{{variable}}` fill-in bar, and searchable modal library.
+   - **Templates**: Categorized image & video presets with preview thumbnails, inline `{{variable}}` fill-in bar, and searchable modal library.
 
-5. **Multimodal References & `@Mention` Continuity**: Upload images/videos or attach URLs; uploaded and generated assets persist in Supabase (`creative-media` bucket + Postgres) and can be referenced across turns via `@handle` autocomplete.
+5. **Multimodal Generate / Reference / Edit Continuity (`@Mention` + `<BeforeAfter>`)**: Upload images/videos or attach URLs, choose `"Edit this"` vs. `"Use as reference"` via OpenUI choice chips, click **Edit** on any media card to compare Before/After results interactively, and browse all uploaded & generated media from the sidebar **My Media** gallery.
 
 6. **Independent Image & Video Model Selection**: Switch between **5 Image models** (`FLUX.1 Schnell`, `Z Image Turbo`, `Nano Banana`, `Nano Banana 2`, `Nano Banana Pro`) and **4 Video models** (`H3 Max Turbo`, `H3 Max`, `Kling 2.5 Turbo Pro`, `Kling 3 Pro`) without selecting both at once.
 
@@ -92,15 +92,14 @@ npm start
 ---
 
 ## Access & Usage Walkthrough (For Reviewers)
-1. **Browse Unauthenticated**: Open the home page to preview the hero workspace, model selector, category chips, and 12 curated image templates.
-2. **Sign Up / Log In**: Click **Log in** in the header (or submit any prompt) to create an email + password account (`6+` characters). Each user gets an isolated `Recents` sidebar and credit balance.
+1. **Browse Unauthenticated**: Open the home page to preview the hero workspace, model selector, category chips, and curated templates.
+2. **Sign Up / Log In**: Click **Log in** in the header (or submit any prompt) to create an email + password account (`6+` characters), or sign in with the test reviewer account:
+   - **Username / Email:** `test@gmail.com`
+   - **Password:** `Test@123`
+   *(Each user gets an isolated `Recents` sidebar, private `My Media` library, and credit balance.)*
 3. **Credits & Billing**:
    - New accounts start at `0` credits and open the **Buy Credits** modal when credits are required for generation.
    - In local/test environments with Razorpay test keys configured, you can complete a test checkout (or grant test credits directly in Supabase Table Editor -> `public.user_credits`).
 4. **Generate & Iterate**:
-   - Pick an Image or Video model, optionally choose an Image Template or upload a reference image/video/URL, and click **Create**.
-   - Answer any clarifying OpenUI questions inline, inspect workflow steps, download results, or ask follow-up revisions (`@handle` mentions saved assets automatically).
-
----
-
-
+   - Pick an Image or Video model, optionally choose a Skill or Template or upload a reference/target image, video, or URL, and click **Generate**.
+   - Answer any clarifying OpenUI questions inline, inspect workflow steps, click **Edit** on any media card for Before/After comparison, download results, or open **My Media** in the sidebar to reuse uploaded/generated assets.
