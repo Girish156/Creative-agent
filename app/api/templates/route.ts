@@ -4,12 +4,16 @@ import { listImageTemplates } from "@/lib/db-workflows";
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
   const category = searchParams.get("category")?.trim();
+  const mediaType = searchParams.get("mediaType")?.trim();
 
   const data = await listImageTemplates();
-  const templates =
-    category && category !== "All"
-      ? data.templates.filter((t) => t.category === category)
-      : data.templates;
+  let templates = data.templates;
+  if (mediaType === "image" || mediaType === "video") {
+    templates = templates.filter((t) => t.mediaType === mediaType);
+  }
+  if (category && category !== "All") {
+    templates = templates.filter((t) => t.category === category);
+  }
 
   return Response.json({
     templates,
@@ -27,6 +31,7 @@ export async function POST(req: Request) {
   const body = (await req.json()) as {
     title?: string;
     category?: string;
+    mediaType?: "image" | "video";
     description?: string;
     promptTemplate?: string;
     variables?: unknown[];
@@ -36,6 +41,7 @@ export async function POST(req: Request) {
 
   const title = body.title?.trim();
   const promptTemplate = body.promptTemplate?.trim();
+  const mediaType = body.mediaType === "video" ? "video" : "image";
   if (!title || !promptTemplate) {
     return Response.json({ error: "Title and promptTemplate are required." }, { status: 400 });
   }
@@ -46,13 +52,14 @@ export async function POST(req: Request) {
     .insert({
       slug,
       title,
-      category: body.category?.trim() || "Scenes & Worlds",
+      category: body.category?.trim() || (mediaType === "video" ? "Video Ad" : "Scenes & Worlds"),
+      media_type: mediaType,
       description: body.description?.trim() || "",
       prompt_template: promptTemplate,
       variables: Array.isArray(body.variables) ? body.variables : [],
       preset_config: body.presetConfig ?? {},
       tags: Array.isArray(body.tags) ? body.tags : [],
-      badge: "Custom Image",
+      badge: mediaType === "video" ? "Custom Video" : "Custom Image",
       is_system: false,
     })
     .select("*")

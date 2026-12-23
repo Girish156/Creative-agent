@@ -3,7 +3,9 @@
 import { useMemo, useState } from "react";
 import {
   IMAGE_TEMPLATE_CATEGORIES,
+  VIDEO_TEMPLATE_CATEGORIES,
   type AgentTemplate,
+  type MediaScope,
 } from "@/lib/templates-types";
 import { RenderTemplateIcon, SparklesIcon } from "@/app/components/TemplateIcons";
 import { Tilt3DPanel } from "@/app/components/Tilt3DCard";
@@ -11,25 +13,38 @@ import { Tilt3DPanel } from "@/app/components/Tilt3DCard";
 export function TemplateLibraryModal({
   open,
   initialCategory = "All",
+  mediaType,
   templates,
   activeTemplateId,
+  onMediaTypeChange,
   onClose,
   onSelectTemplate,
 }: {
   open: boolean;
   initialCategory?: string;
+  mediaType: MediaScope;
   templates: AgentTemplate[];
   activeTemplateId?: string | null;
+  onMediaTypeChange: (next: MediaScope) => void;
   onClose: () => void;
   onSelectTemplate: (template: AgentTemplate) => void;
 }) {
   const [category, setCategory] = useState<string>(initialCategory);
   const [query, setQuery] = useState("");
 
+  const categories = mediaType === "video" ? VIDEO_TEMPLATE_CATEGORIES : IMAGE_TEMPLATE_CATEGORIES;
+  const activeCategory = (categories as readonly string[]).includes(category) ? category : "All";
+
+  const scopedCount = useMemo(
+    () => templates.filter((t) => t.mediaType === mediaType).length,
+    [templates, mediaType],
+  );
+
   const filteredTemplates = useMemo(() => {
     const q = query.trim().toLowerCase();
     return templates.filter((t) => {
-      if (category !== "All" && t.category !== category) return false;
+      if (t.mediaType !== mediaType) return false;
+      if (activeCategory !== "All" && t.category !== activeCategory) return false;
       if (!q) return true;
       return (
         t.title.toLowerCase().includes(q) ||
@@ -38,7 +53,7 @@ export function TemplateLibraryModal({
         t.tags.some((tag) => tag.toLowerCase().includes(q))
       );
     });
-  }, [templates, category, query]);
+  }, [templates, mediaType, activeCategory, query]);
 
   if (!open) return null;
 
@@ -50,7 +65,7 @@ export function TemplateLibraryModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Image Templates Library"
+        aria-label="Templates Library"
         onClick={(e) => e.stopPropagation()}
         className="prism-glass-strong animate-pop-in flex max-h-[90dvh] w-full max-w-5xl flex-col overflow-hidden rounded-[24px] sm:rounded-[28px]"
       >
@@ -61,20 +76,41 @@ export function TemplateLibraryModal({
               <SparklesIcon className="h-4 w-4" />
             </span>
             <div>
-              <h2 className="font-display text-sm font-bold text-[var(--ink)]">Image Templates</h2>
+              <h2 className="font-display text-sm font-bold text-[var(--ink)]">Templates</h2>
               <p className="text-[11px] text-[var(--muted)]">
-                {templates.length} presets for portraits, products, logos, posters, anime, and worlds
+                {scopedCount} {mediaType === "video" ? "video" : "image"} presets ready to customize
               </p>
             </div>
           </div>
 
-          <div className="flex w-full items-center gap-2 sm:w-auto">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+            <div className="inline-flex rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] p-0.5 text-xs font-semibold">
+              {(["image", "video"] as const).map((mode) => {
+                const active = mediaType === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => {
+                      onMediaTypeChange(mode);
+                      setCategory("All");
+                    }}
+                    className={`rounded-full px-3 py-1 capitalize transition ${active
+                      ? "bg-[#4f46e5] text-white shadow-xs"
+                      : "text-[var(--muted)] hover:text-[var(--ink)]"
+                      }`}
+                  >
+                    {mode}
+                  </button>
+                );
+              })}
+            </div>
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search image templates…"
-              className="min-w-0 flex-1 rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-3.5 py-1.5 text-xs text-[var(--ink)] placeholder:text-[var(--muted)] outline-none focus:border-[var(--violet)] sm:w-64 sm:flex-none"
+              placeholder={`Search ${mediaType} templates…`}
+              className="min-w-0 flex-1 rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-3.5 py-1.5 text-xs text-[var(--ink)] placeholder:text-[var(--muted)] outline-none focus:border-[var(--violet)] sm:w-56 sm:flex-none"
             />
             <button
               type="button"
@@ -89,8 +125,8 @@ export function TemplateLibraryModal({
         {/* Body: Sidebar Categories + Grid */}
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <aside className="studio-scroll flex shrink-0 gap-1 overflow-x-auto border-b border-[var(--line)] p-3 md:w-56 md:flex-col md:overflow-y-auto md:border-r md:border-b-0">
-            {IMAGE_TEMPLATE_CATEGORIES.map((cat) => {
-              const active = category === cat;
+            {categories.map((cat) => {
+              const active = activeCategory === cat;
               return (
                 <button
                   key={cat}
@@ -110,7 +146,7 @@ export function TemplateLibraryModal({
           <div className="studio-scroll flex-1 overflow-y-auto p-4 sm:p-5">
             {filteredTemplates.length === 0 ? (
               <div className="py-16 text-center text-xs text-[var(--muted)]">
-                No image templates match your filter.
+                No templates match your filter.
               </div>
             ) : (
               <div className="ca-grid grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -164,13 +200,13 @@ export function TemplateLibraryModal({
                         <div className="p-3.5">
                           <p className="line-clamp-2 text-xs leading-relaxed text-[var(--muted)]">{tpl.description}</p>
                           {tpl.variables.length > 0 && (
-                            <div className="mt-2.5 flex flex-wrap gap-1">
+                            <div className="mt-2.5 flex flex-wrap gap-1.5">
                               {tpl.variables.map((v) => (
                                 <span
                                   key={v.key}
-                                  className="rounded-md border border-[var(--line)] bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--violet)]"
+                                  className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--ink)]"
                                 >
-                                  {`{{${v.key}}}`}
+                                  {v.label}
                                 </span>
                               ))}
                             </div>

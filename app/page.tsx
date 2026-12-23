@@ -19,16 +19,24 @@ import {
 } from "@openuidev/react-ui";
 import type { Snapshot } from "@/lib/fal";
 import {
+  DEFAULT_EDIT_IMAGE_MODEL,
   DEFAULT_MODEL,
+  DEFAULT_VIDEO_MODEL,
   IMAGE_MODELS,
   VIDEO_MODELS,
+  modelSupportsEdit,
 } from "@/lib/models";
 import {
+  BUILTIN_AGENT_SKILLS,
   BUILTIN_IMAGE_TEMPLATES,
+  IMAGE_SKILL_CATEGORIES,
   IMAGE_TEMPLATE_CATEGORIES,
-  QUICK_IMAGE_CATEGORIES,
+  VIDEO_SKILL_CATEGORIES,
+  VIDEO_TEMPLATE_CATEGORIES,
   extractMentionHandles,
+  type AgentSkill,
   type AgentTemplate,
+  type MediaScope,
   type ProjectAsset,
   type WorkflowRunRecord,
   type WorkflowStepRecord,
@@ -36,13 +44,17 @@ import {
 } from "@/lib/templates-types";
 import { RenderTemplateIcon, SparklesIcon, Spinner } from "@/app/components/TemplateIcons";
 import { Tilt3DPanel, Tilt3DPresetCard } from "@/app/components/Tilt3DCard";
+import { SkillDetailsModal } from "@/app/components/SkillDetailsModal";
+import { SkillPickerModal } from "@/app/components/SkillPickerModal";
 import { TemplateLibraryModal } from "@/app/components/TemplateLibraryModal";
 import { TemplateVariablesBar } from "@/app/components/TemplateVariablesBar";
 import { MentionAutocomplete } from "@/app/components/MentionAutocomplete";
 import { ProjectAssetsDrawer } from "@/app/components/ProjectAssetsDrawer";
 import { WorkflowStepTracker } from "@/app/components/WorkflowStepTracker";
 import { AuthModal } from "@/app/components/AuthModal";
+import { BeforeAfter } from "@/app/components/BeforeAfter";
 import { BuyCreditsModal, CreditGemIcon } from "@/app/components/BuyCreditsModal";
+import { UserMediaModal } from "@/app/components/UserMediaModal";
 import {
   OpenUIAgentMessage,
   OpenUICallout,
@@ -84,6 +96,7 @@ type AgentBody =
     message: string;
     prompt: string;
     conversationId?: string;
+    skillId?: string | null;
     templateId?: string | null;
     templateVariables?: Record<string, string>;
     mentionedAssetIds?: string[];
@@ -111,7 +124,7 @@ type AgentBody =
 const isStopped = (s?: Snapshot) => !!s && (s.phase === "finished" || s.phase === "waiting_for_input");
 
 const PROMPT_HINTS = [
-  "Paint a scene with words, attach an image to remix, or choose an image template below…",
+  "Paint a scene with words, attach an image to remix, or choose a template below…",
   "Turn a brief into a studio portrait, product hero shot, brand logo, poster, or anime art…",
   "Paste a reference URL or type @ to reuse saved characters and products across images…",
 ] as const;
@@ -149,6 +162,7 @@ export default function Home() {
   const baseTurns = activeChat?.turns ?? EMPTY_TURNS;
   const conversationId = activeChat?.conversationId;
 
+  const [skillsCatalog, setSkillsCatalog] = useState<AgentSkill[]>(BUILTIN_AGENT_SKILLS);
   const [templatesCatalog, setTemplatesCatalog] = useState<AgentTemplate[]>(BUILTIN_IMAGE_TEMPLATES);
   const [assetsByProject, setAssetsByProject] = useState<Record<string, ProjectAsset[]>>({});
   const [runsByProject, setRunsByProject] = useState<Record<string, Record<string, WorkflowRunRecord>>>({});
@@ -205,7 +219,14 @@ export default function Home() {
   const [model, setModel] = useState<string | undefined>(DEFAULT_MODEL);
   const [videoModel, setVideoModel] = useState<string | undefined>(undefined);
 
+  const [catalogMediaType, setCatalogMediaType] = useState<MediaScope>("image");
+  const [catalogTab, setCatalogTab] = useState<"templates" | "skills">("templates");
   const [selectedCategory, setSelectedCategory] = useState<string>("All");
+  const [selectedSkillCategory, setSelectedSkillCategory] = useState<string>("All");
+  const [activeSkill, setActiveSkill] = useState<AgentSkill | null>(null);
+  const [skillModalOpen, setSkillModalOpen] = useState(false);
+  const [detailSkill, setDetailSkill] = useState<AgentSkill | null>(null);
+  const [skillRulesExpanded, setSkillRulesExpanded] = useState(false);
   const [activeTemplate, setActiveTemplate] = useState<AgentTemplate | null>(null);
   const [templateVariables, setTemplateVariables] = useState<Record<string, string>>({});
   const [libraryModalOpen, setLibraryModalOpen] = useState(false);
@@ -224,6 +245,7 @@ export default function Home() {
   const [authReason, setAuthReason] = useState<"create" | "manual">("manual");
   const [authError, setAuthError] = useState<string | null>(null);
   const [buyCreditsOpen, setBuyCreditsOpen] = useState(false);
+  const [userMediaModalOpen, setUserMediaModalOpen] = useState(false);
   const [paymentNotice, setPaymentNotice] = useState<{
     tone: "success" | "error" | "info";
     text: string;
@@ -303,6 +325,14 @@ export default function Home() {
     } catch {
       // Ignore URL parse errors
     }
+
+    fetch("/api/skills")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        if (Array.isArray(data.skills) && data.skills.length > 0) setSkillsCatalog(data.skills);
+      })
+      .catch(() => { });
 
     fetch("/api/templates")
       .then((res) => (res.ok ? res.json() : null))
@@ -586,14 +616,21 @@ export default function Home() {
 
     const templateToUse = extraOptions?.reviseStepId ? null : activeTemplate;
     if (activeUser) {
-      const targetImageModel =
-        templateToUse?.presetConfig?.modelPreference &&
-        IMAGE_MODELS.some((m) => m.id === templateToUse.presetConfig.modelPreference)
-          ? templateToUse.presetConfig.modelPreference
+      const isVideoTpl = templateToUse?.mediaType === "video";
+      const prefModel = templateToUse?.presetConfig?.modelPreference;
+      const targetImageModel = isVideoTpl
+        ? undefined
+        : prefModel && IMAGE_MODELS.some((m) => m.id === prefModel)
+          ? prefModel
           : model;
+      const targetVideoModel =
+        videoModel ??
+        (isVideoTpl
+          ? (prefModel && VIDEO_MODELS.some((m) => m.id === prefModel) ? prefModel : DEFAULT_VIDEO_MODEL)
+          : undefined);
       const estimate = estimateGenerationCredits({
         imageModel: targetImageModel,
-        videoModel,
+        videoModel: targetVideoModel,
         prompt: p || templateToUse?.promptTemplate,
       });
       if (activeUser.credits < estimate.requiredCredits) {
@@ -626,7 +663,14 @@ export default function Home() {
     const isExistingTurnUpdate = Boolean(extraOptions?.targetTurnKey);
     const nextTurns: Turn[] = isExistingTurnUpdate
       ? baseTurnsList.map((t) =>
-        t.key === key ? { ...t, error: undefined, clarification: undefined } : t,
+        t.key === key
+          ? {
+            ...t,
+            error: undefined,
+            clarification: undefined,
+            attachment: activeAttachment ?? t.attachment,
+          }
+          : t,
       )
       : [
         ...baseTurnsList,
@@ -666,6 +710,7 @@ export default function Home() {
       message: p,
       prompt: p,
       conversationId,
+      skillId: extraOptions?.reviseStepId ? null : activeSkill?.id ?? null,
       templateId: templateToUse?.id ?? null,
       templateVariables: templateToUse ? templateVariables : undefined,
       mentionedAssetIds: combinedAssetIds,
@@ -687,9 +732,30 @@ export default function Home() {
     });
   }
 
+  function attachAssetForEdit(item: AttachmentItem) {
+    const nextKind = item.kind === "video" ? "video" : "image";
+    handleMediaModeChange(nextKind);
+    setAttachment({
+      ...item,
+      kind: nextKind,
+      role: "edit",
+    });
+    requestAnimationFrame(() => promptRef.current?.focus());
+  }
+
   function handleSubmitClarification(turn: Turn, answers: Record<string, string>) {
     if (busy || !activeChatId) return;
-    send(turn.prompt, turns, turn.attachment, {
+    const roleAnswer = answers.attachment_role?.trim().toLowerCase();
+    const resolvedRole: AttachmentItem["role"] | undefined = roleAnswer
+      ? roleAnswer.includes("edit")
+        ? "edit"
+        : "reference"
+      : undefined;
+    const nextAttachment =
+      turn.attachment && resolvedRole
+        ? { ...turn.attachment, role: resolvedRole }
+        : turn.attachment;
+    send(turn.prompt, turns, nextAttachment, {
       existingRunId: turn.workflowRun?.id,
       clarificationAnswers: answers,
       targetTurnKey: turn.key,
@@ -763,6 +829,9 @@ export default function Home() {
     setAttachment(undefined);
     setUrlInputOpen(false);
     setUrlDraft("");
+    setActiveSkill(null);
+    setDetailSkill(null);
+    setSkillRulesExpanded(false);
     setActiveTemplate(null);
     setTemplateVariables({});
     setMentionedAssetIds([]);
@@ -786,14 +855,22 @@ export default function Home() {
     setConfirmNewChatOpen(false);
     setStoredActiveChatId(chat.id);
     if (chat.videoModel && VIDEO_MODELS.some((m) => m.id === chat.videoModel) && !chat.imageModel) {
+      setCatalogMediaType("video");
       setVideoModel(chat.videoModel);
       setModel(undefined);
     } else if (chat.imageModel && IMAGE_MODELS.some((m) => m.id === chat.imageModel)) {
+      setCatalogMediaType("image");
       setModel(chat.imageModel);
       setVideoModel(undefined);
     }
     setPrompt("");
     setAttachment(undefined);
+    const lastRunWithSkill = [...chat.turns].reverse().find((tr) => tr.workflowRun?.skillId)?.workflowRun;
+    const restoredSkill = lastRunWithSkill?.skillId
+      ? skillsCatalog.find((s) => s.id === lastRunWithSkill.skillId) ?? null
+      : null;
+    setActiveSkill(restoredSkill);
+    setSkillRulesExpanded(false);
     setActiveTemplate(null);
     setTemplateVariables({});
     setMentionOpen(false);
@@ -832,15 +909,41 @@ export default function Home() {
     }
   }
 
+  function handleMediaModeChange(mode: MediaScope) {
+    setCatalogMediaType(mode);
+    setSelectedCategory("All");
+    setSelectedSkillCategory("All");
+    if (mode === "video") {
+      setVideoModel((prev) => prev ?? DEFAULT_VIDEO_MODEL);
+      setModel(undefined);
+    } else {
+      setModel((prev) => prev ?? DEFAULT_MODEL);
+      setVideoModel(undefined);
+    }
+  }
+
   function selectTemplate(tpl: AgentTemplate) {
+    setCatalogMediaType(tpl.mediaType);
     setActiveTemplate(tpl);
     const defaults: Record<string, string> = {};
     for (const v of tpl.variables) {
       if (v.defaultValue) defaults[v.key] = v.defaultValue;
     }
     setTemplateVariables(defaults);
-    if (tpl.presetConfig?.modelPreference && IMAGE_MODELS.some((m) => m.id === tpl.presetConfig.modelPreference)) {
-      setModel(tpl.presetConfig.modelPreference);
+    const pref = tpl.presetConfig?.modelPreference;
+    if (tpl.mediaType === "video") {
+      if (pref && VIDEO_MODELS.some((m) => m.id === pref)) {
+        setVideoModel(pref);
+      } else if (!videoModel) {
+        setVideoModel(DEFAULT_VIDEO_MODEL);
+      }
+      setModel(undefined);
+    } else {
+      if (pref && IMAGE_MODELS.some((m) => m.id === pref)) {
+        setModel(pref);
+      } else if (!model) {
+        setModel(DEFAULT_MODEL);
+      }
       setVideoModel(undefined);
     }
     promptRef.current?.focus();
@@ -916,10 +1019,20 @@ export default function Home() {
 
   const filteredTemplates = useMemo(
     () =>
-      selectedCategory === "All"
-        ? templatesCatalog
-        : templatesCatalog.filter((t) => t.category === selectedCategory),
-    [templatesCatalog, selectedCategory],
+      templatesCatalog.filter((t) => {
+        if (t.mediaType !== catalogMediaType) return false;
+        return selectedCategory === "All" || t.category === selectedCategory;
+      }),
+    [templatesCatalog, catalogMediaType, selectedCategory],
+  );
+
+  const filteredSkills = useMemo(
+    () =>
+      skillsCatalog.filter((s) => {
+        if (s.mediaType !== catalogMediaType) return false;
+        return selectedSkillCategory === "All" || s.category === selectedSkillCategory;
+      }),
+    [skillsCatalog, catalogMediaType, selectedSkillCategory],
   );
 
   const activeMentionedAssets = useMemo(() => {
@@ -953,6 +1066,54 @@ export default function Home() {
         </div>
       )}
 
+      {activeSkill && (
+        <div className="mb-2 rounded-2xl border border-[#4f46e5]/30 bg-[#4f46e5]/8 px-3 py-2 text-xs text-[var(--ink)] backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#4f46e5] text-white">
+                <RenderTemplateIcon icon={activeSkill.icon} className="h-3.5 w-3.5" />
+              </span>
+              <div className="min-w-0">
+                <span className="font-semibold text-[var(--ink)]">Skill: {activeSkill.name}</span>
+                <span className="ml-2 text-[11px] text-[var(--muted)]">
+                  · {activeSkill.rules.length} rules active for generation
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSkillRulesExpanded((v) => !v)}
+                className="rounded-full border border-[var(--line)] bg-[var(--surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ink)] hover:border-[#4f46e5]/45"
+              >
+                {skillRulesExpanded ? "Hide rules" : "View rules"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveSkill(null);
+                  setSkillRulesExpanded(false);
+                }}
+                title="Clear active skill"
+                className="rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--muted)] hover:border-rose-500/45 hover:text-rose-500"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+          {skillRulesExpanded && activeSkill.rules.length > 0 && (
+            <ul className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--ink)]">
+              {activeSkill.rules.map((rule, idx) => (
+                <li key={idx} className="flex items-start gap-1.5">
+                  <span className="font-bold text-[var(--violet)]">•</span>
+                  <span>{rule}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {activeTemplate && (
         <TemplateVariablesBar
           template={activeTemplate}
@@ -971,36 +1132,108 @@ export default function Home() {
       )}
 
       {(attachment || uploading) && (
-        <div className="mb-2.5 flex items-center gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] backdrop-blur-md">
+        <div className="mb-2.5 flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] backdrop-blur-md">
           {uploading ? (
             <span className="flex items-center gap-2">
               <Spinner /> Uploading media…
             </span>
           ) : attachment?.kind === "image" ? (
             <>
+              {attachment.role === "edit" && (
+                <span className="rounded-full bg-[#4f46e5]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--violet)]">
+                  Editing:
+                </span>
+              )}
               <img src={attachment.url} alt="" className="h-9 w-9 rounded-lg object-cover ring-1 ring-[var(--line)]" />
-              <span className="truncate font-medium">{attachment.name || "Reference image"}</span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-medium">
+                  {attachment.name || (attachment.role === "edit" ? "Target image" : "Attached image")}
+                </p>
+                {attachment.role === "edit" && !modelSupportsEdit(model ?? DEFAULT_MODEL) && (
+                  <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-amber-500">
+                    <span>Current model does not support editing.</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleMediaModeChange("image");
+                        setModel(DEFAULT_EDIT_IMAGE_MODEL);
+                      }}
+                      className="font-semibold underline hover:text-amber-400"
+                    >
+                      Switch to Nano Banana 2
+                    </button>
+                  </p>
+                )}
+              </div>
+              {attachment.role !== "edit" ? (
+                <button
+                  type="button"
+                  onClick={() => setAttachment({ ...attachment, role: "edit" })}
+                  className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] transition hover:border-[#4f46e5]/50 hover:text-[var(--violet)]"
+                >
+                  ✎ Edit
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAttachment({ ...attachment, role: "reference" })}
+                  className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--muted)] transition hover:text-[var(--ink)]"
+                >
+                  Reference instead
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setAttachment(undefined)}
-                className="ml-auto rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 ✕
               </button>
             </>
           ) : attachment?.kind === "video" ? (
             <>
+              {attachment.role === "edit" && (
+                <span className="rounded-full bg-[#4f46e5]/15 px-2 py-0.5 text-[11px] font-semibold text-[var(--violet)]">
+                  Editing:
+                </span>
+              )}
               <video
                 src={attachment.url}
                 muted
                 playsInline
                 className="h-9 w-14 rounded-lg bg-black object-cover ring-1 ring-[var(--line)]"
               />
-              <span className="truncate font-medium">{attachment.name || "Reference video"}</span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-medium">
+                  {attachment.name || (attachment.role === "edit" ? "Target video" : "Attached video")}
+                </p>
+                {attachment.role === "edit" && !modelSupportsEdit(videoModel ?? DEFAULT_VIDEO_MODEL) && (
+                  <p className="mt-0.5 text-[11px] text-amber-500">
+                    Selected video model does not support editing.
+                  </p>
+                )}
+              </div>
+              {attachment.role !== "edit" ? (
+                <button
+                  type="button"
+                  onClick={() => setAttachment({ ...attachment, role: "edit" })}
+                  className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] transition hover:border-[#4f46e5]/50 hover:text-[var(--violet)]"
+                >
+                  ✎ Edit
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAttachment({ ...attachment, role: "reference" })}
+                  className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--muted)] transition hover:text-[var(--ink)]"
+                >
+                  Reference instead
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setAttachment(undefined)}
-                className="ml-auto rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                className="rounded-md px-1.5 py-0.5 text-[var(--muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
               >
                 ✕
               </button>
@@ -1010,7 +1243,7 @@ export default function Home() {
               <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#4f46e5]/12 text-[var(--violet)]">
                 <LinkIcon className="h-3.5 w-3.5" />
               </span>
-              <span className="truncate font-medium text-[var(--ink)]">{attachment?.url}</span>
+              <span className="min-w-0 flex-1 truncate font-medium text-[var(--ink)]">{attachment?.url}</span>
               <button
                 type="button"
                 onClick={() => setAttachment(undefined)}
@@ -1158,42 +1391,43 @@ export default function Home() {
               <span className="hidden sm:inline">URL</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setLibraryModalOpen(true)}
-              className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition hover:-translate-y-0.5 ${activeTemplate
-                ? "border-[#4f46e5]/50 bg-[#4f46e5]/12 text-[var(--ink)] shadow-sm"
-                : "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)] hover:border-[#4f46e5]/45"
-                }`}
+            <div
+              role="group"
+              aria-label="Generation media type"
+              className="inline-flex h-8 items-center rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] p-0.5 text-xs font-semibold"
             >
-              <TemplateGridIcon className="h-3.5 w-3.5 shrink-0 text-[var(--violet)]" />
-              <span className="max-w-[130px] truncate sm:max-w-none">{activeTemplate ? activeTemplate.title : "Image Templates"}</span>
-            </button>
-
-            {activeTemplate && (
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTemplate(null);
-                  setTemplateVariables({});
-                }}
-                title="Clear selected template"
-                className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] text-xs text-[var(--muted)] transition hover:border-rose-500/45 hover:text-rose-500"
-              >
-                ✕
-              </button>
-            )}
+              {(["image", "video"] as const).map((mode) => {
+                const active = catalogMediaType === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => handleMediaModeChange(mode)}
+                    aria-pressed={active}
+                    className={`h-full rounded-full px-3 capitalize transition ${active
+                      ? "bg-[#4f46e5] text-white shadow-xs"
+                      : "text-[var(--muted)] hover:text-[var(--ink)]"
+                      }`}
+                  >
+                    {mode}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
             <ModelSelector
+              mediaType={catalogMediaType}
               imageModel={model}
               videoModel={videoModel}
               onImageChange={(id) => {
+                setCatalogMediaType("image");
                 setModel(id);
                 setVideoModel(undefined);
               }}
               onVideoChange={(id) => {
+                setCatalogMediaType("video");
                 setVideoModel(id);
                 setModel(undefined);
               }}
@@ -1203,11 +1437,11 @@ export default function Home() {
             <button
               type="submit"
               disabled={busy || uploading || (!(prompt ?? "").trim() && !activeTemplate)}
-              title={(prompt ?? "").trim() || activeTemplate ? "Send" : "Type a prompt first"}
+              title={(prompt ?? "").trim() || activeTemplate ? "Generate" : "Type a prompt first"}
               className="ca-create flex h-8 items-center gap-1.5 rounded-full bg-gradient-to-r from-[#4f46e5] to-[#3730a3] px-4 text-xs font-semibold text-white shadow-[0_10px_26px_-8px_rgba(79,70,229,0.5)] enabled:active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <SparklesIcon className="h-3.5 w-3.5" />
-              <span>{busy ? "Creating…" : "Create"}</span>
+              <span>{busy ? "Generating…" : "Generate"}</span>
             </button>
           </div>
         </div>
@@ -1363,6 +1597,25 @@ export default function Home() {
                     <span className="text-[11px] opacity-85 transition group-hover:opacity-100">✦</span>
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileSidebarOpen(false);
+                      setUserMediaModalOpen(true);
+                    }}
+                    className="mt-2 flex w-full items-center justify-between rounded-2xl border border-[var(--line)] bg-[var(--surface-subtle)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] transition duration-200 hover:-translate-y-0.5 hover:border-[#4f46e5]/45 hover:text-[var(--violet)]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" className="h-4 w-4 text-[var(--violet)]">
+                        <rect x="3" y="4" width="18" height="16" rx="3" />
+                        <circle cx="8.5" cy="9.5" r="1.5" />
+                        <path d="m21 15-4.5-4.5L7 20" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                      <span>My Media</span>
+                    </span>
+                    <span className="text-[11px] text-[var(--muted)]">↗</span>
+                  </button>
+
                   <div className="mt-4 mb-2 flex items-center justify-between px-1.5">
                     <span className="text-[11px] font-semibold uppercase tracking-widest text-[var(--muted)]">
                       Recents
@@ -1506,6 +1759,19 @@ export default function Home() {
                   >
                     <PlusChatIcon className="h-4 w-4" />
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setUserMediaModalOpen(true)}
+                    title="My Media"
+                    aria-label="My Media"
+                    className="rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] p-2 text-[var(--ink)] transition hover:-translate-y-0.5 hover:border-[#4f46e5]/45 hover:text-[var(--violet)]"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" className="h-4 w-4">
+                      <rect x="3" y="4" width="18" height="16" rx="3" />
+                      <circle cx="8.5" cy="9.5" r="1.5" />
+                      <path d="m21 15-4.5-4.5L7 20" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
                 </div>
               )}
             </div>
@@ -1592,8 +1858,11 @@ export default function Home() {
                     await fetch("/api/auth/logout", { method: "POST" }).catch(() => { });
                     setAuthUser(null);
                     setBuyCreditsOpen(false);
+                    setUserMediaModalOpen(false);
                     setPaymentNotice(null);
                     setAssetsDrawerOpen(false);
+                    setSkillModalOpen(false);
+                    setDetailSkill(null);
                     setLibraryModalOpen(false);
                     clearRecentsState();
                     setRemoteConversations([]);
@@ -1707,180 +1976,330 @@ export default function Home() {
 
               {chatBoxForm(true)}
 
-              {/* Quick Image Category Pills below Chat Box */}
-              <div className="mx-auto mt-5 flex max-w-3xl flex-wrap items-center justify-center gap-2">
-                {QUICK_IMAGE_CATEGORIES.map((cat) => {
-                  const active = selectedCategory === cat;
-                  return (
+              {/* Templates & Skills Showcase below Chat Box */}
+              <section ref={catalogRef} className="mt-12">
+                <div className="flex flex-nowrap items-center justify-between gap-2 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex shrink-0 flex-nowrap items-center gap-1.5">
+                    {/* Image / Video Mode Selector */}
+                    <div
+                      role="group"
+                      aria-label="Filter templates and skills by media type"
+                      className="inline-flex shrink-0 items-center rounded-full border border-[var(--line)] bg-[var(--surface)] p-0.5 text-xs font-semibold shadow-xs"
+                    >
+                      {(["image", "video"] as const).map((mode) => {
+                        const active = catalogMediaType === mode;
+                        return (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => handleMediaModeChange(mode)}
+                            aria-pressed={active}
+                            className={`whitespace-nowrap rounded-full px-2.5 py-1 capitalize transition ${active
+                              ? "bg-[#4f46e5] text-white shadow-xs"
+                              : "text-[var(--muted)] hover:text-[var(--ink)]"
+                              }`}
+                          >
+                            {mode}
+                          </button>
+                        );
+                      })}
+                    </div>
+
                     <button
-                      key={cat}
                       type="button"
-                      onClick={() => {
-                        setSelectedCategory(active ? "All" : cat);
-                        catalogRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                      }}
-                      className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] ${active
-                        ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)] shadow-md"
-                        : "border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[#4f46e5]/45"
+                      onClick={() => setCatalogTab("templates")}
+                      aria-pressed={catalogTab === "templates"}
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-semibold shadow-xs transition duration-200 hover:-translate-y-0.5 ${catalogTab === "templates"
+                        ? "border-[#4f46e5] bg-[#4f46e5]/12 text-[var(--ink)] ring-1 ring-[#4f46e5]/30"
+                        : "border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:border-[#4f46e5]/45 hover:text-[var(--ink)]"
                         }`}
                     >
-                      {cat}
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => setLibraryModalOpen(true)}
-                  className="rounded-full border border-[#4f46e5]/30 bg-[#4f46e5]/10 px-3.5 py-1.5 text-xs font-semibold text-[var(--violet)] transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] hover:bg-[#4f46e5]/18"
-                >
-                  All Image Templates ↗
-                </button>
-              </div>
-
-              {/* Image Templates Showcase below Chat Box */}
-              <section ref={catalogRef} className="mt-12">
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <div className="inline-flex items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface)] px-4 py-1.5 text-xs font-semibold text-[var(--ink)] shadow-xs">
                       <TemplateGridIcon className="h-3.5 w-3.5 text-[var(--violet)]" />
-                      <span>Image Templates</span>
+                      <span>Templates</span>
                       <span className="rounded-full bg-[#4f46e5]/12 px-1.5 py-0.5 text-[10px] font-bold text-[var(--violet)]">
                         {filteredTemplates.length}
                       </span>
-                    </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setCatalogTab("skills")}
+                      aria-pressed={catalogTab === "skills"}
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-semibold shadow-xs transition duration-200 hover:-translate-y-0.5 ${catalogTab === "skills"
+                        ? "border-[#4f46e5] bg-[#4f46e5]/12 text-[var(--ink)] ring-1 ring-[#4f46e5]/30"
+                        : "border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:border-[#4f46e5]/45 hover:text-[var(--ink)]"
+                        }`}
+                    >
+                      <RenderTemplateIcon icon="wand" className="h-3.5 w-3.5 text-[var(--violet)]" />
+                      <span>Skills</span>
+                      <span className="rounded-full bg-[#4f46e5]/12 px-1.5 py-0.5 text-[10px] font-bold text-[var(--violet)]">
+                        {filteredSkills.length}
+                      </span>
+                    </button>
                   </div>
 
                   {/* Category Filter Chips */}
-                  <div className="studio-scroll flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
-                    {IMAGE_TEMPLATE_CATEGORIES.map((cat) => {
-                      const active = selectedCategory === cat;
-                      return (
-                        <button
-                          key={cat}
-                          type="button"
-                          onClick={() => setSelectedCategory(cat)}
-                          className={`shrink-0 rounded-full border px-3 py-1 font-semibold transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] ${active
-                            ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]"
-                            : "border-transparent text-[var(--muted)] hover:border-[var(--line)] hover:bg-[var(--surface)] hover:text-[var(--ink)]"
-                            }`}
-                        >
-                          {cat}
-                        </button>
-                      );
-                    })}
+                  <div className="flex min-w-0 shrink-0 flex-nowrap items-center gap-1 text-xs">
+                    {catalogTab === "templates"
+                      ? (catalogMediaType === "video" ? VIDEO_TEMPLATE_CATEGORIES : IMAGE_TEMPLATE_CATEGORIES).map((cat) => {
+                          const active = selectedCategory === cat;
+                          return (
+                            <button
+                              key={cat}
+                              type="button"
+                              onClick={() => setSelectedCategory(cat)}
+                              className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 font-semibold transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] ${active
+                                ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]"
+                                : "border-transparent text-[var(--muted)] hover:border-[var(--line)] hover:bg-[var(--surface)] hover:text-[var(--ink)]"
+                                }`}
+                            >
+                              {cat}
+                            </button>
+                          );
+                        })
+                      : (catalogMediaType === "video" ? VIDEO_SKILL_CATEGORIES : IMAGE_SKILL_CATEGORIES).map((cat) => {
+                          const active = selectedSkillCategory === cat;
+                          return (
+                            <button
+                              key={cat}
+                              type="button"
+                              onClick={() => setSelectedSkillCategory(cat)}
+                              className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 font-semibold transition duration-200 hover:-translate-y-0.5 hover:-rotate-[1.5deg] ${active
+                                ? "border-[var(--ink)] bg-[var(--ink)] text-[var(--bg)]"
+                                : "border-transparent text-[var(--muted)] hover:border-[var(--line)] hover:bg-[var(--surface)] hover:text-[var(--ink)]"
+                                }`}
+                            >
+                              {cat}
+                            </button>
+                          );
+                        })}
                   </div>
                 </div>
 
                 {/* Editorial Divider Title */}
                 <div className="mt-6 mb-5 flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span className="shrink-0 text-xs font-semibold uppercase tracking-[0.22em] text-[var(--muted)]">
-                    Curated Image Presets
+                    {catalogTab === "skills"
+                      ? catalogMediaType === "video"
+                        ? "Curated Video Skills"
+                        : "Curated Image Skills"
+                      : catalogMediaType === "video"
+                        ? "Curated Video Templates"
+                        : "Curated Image Templates"}
                   </span>
                   <div className="h-px min-w-[2rem] flex-1 bg-gradient-to-r from-[var(--line)] to-transparent" />
                   <span className="w-full text-xs text-[var(--muted)] sm:w-auto">
-                    {selectedCategory === "All" ? "Portraits, Products, Logos, Posters, Art & Restyles" : selectedCategory}
+                    {catalogTab === "skills"
+                      ? selectedSkillCategory === "All"
+                        ? "Tap any skill card to inspect its rules and select it in chat"
+                        : selectedSkillCategory
+                      : selectedCategory === "All"
+                        ? catalogMediaType === "video"
+                          ? "Video Ads, UGC Reels, Stories, 360° Spins & Logo Motion"
+                          : "Portraits, Products, Logos, Posters, Art & Restyles"
+                        : selectedCategory}
                   </span>
                 </div>
 
-                {/* Image Templates 3D Layered Cards Grid */}
-                <div className="ca-grid prism-preset-grid">
-                  {filteredTemplates.map((tpl, idx) => {
-                    const isSelected = activeTemplate?.id === tpl.id;
-                    const cardGradient = PRESET_HUES[idx % PRESET_HUES.length];
-                    const hasPreview = Boolean(tpl.previewUrl);
-                    return (
-                      <Tilt3DPresetCard
-                        key={`${selectedCategory}-${tpl.id}`}
-                        maxTilt={11}
-                        scale={1.04}
-                        onClick={() => selectTemplate(tpl)}
-                        ariaPressed={isSelected}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            selectTemplate(tpl);
-                          }
-                        }}
-                        className="ca-card prism-preset-card group relative flex cursor-pointer flex-col justify-between rounded-[26px] p-5 transition-[box-shadow]"
-                      >
-                        {/* Inner clipped preview image / gradient layer so .ca-card preserves 3D depth */}
-                        <div
-                          aria-hidden="true"
-                          style={hasPreview ? undefined : { background: cardGradient }}
-                          className={`pointer-events-none absolute inset-0 overflow-hidden rounded-[26px] border ${isSelected
-                            ? "border-[#4f46e5] shadow-[0_22px_50px_-14px_rgba(79,70,229,0.35)]"
-                            : "border-[var(--line)] shadow-[var(--shadow-glass)]"
-                            }`}
+                {/* 3D Layered Cards Grid (Templates or Skills) */}
+                {catalogTab === "templates" ? (
+                  <div className="ca-grid prism-preset-grid">
+                    {filteredTemplates.map((tpl, idx) => {
+                      const isSelected = activeTemplate?.id === tpl.id;
+                      const cardGradient = PRESET_HUES[idx % PRESET_HUES.length];
+                      const hasPreview = Boolean(tpl.previewUrl);
+                      return (
+                        <Tilt3DPresetCard
+                          key={`${selectedCategory}-${tpl.id}`}
+                          maxTilt={11}
+                          scale={1.04}
+                          onClick={() => selectTemplate(tpl)}
+                          ariaPressed={isSelected}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              selectTemplate(tpl);
+                            }
+                          }}
+                          className="ca-card prism-preset-card group relative flex cursor-pointer flex-col justify-between rounded-[26px] p-5 transition-[box-shadow]"
                         >
-                          {tpl.previewUrl && (
-                            <>
-                              <img
-                                src={tpl.previewUrl}
-                                alt=""
-                                loading="lazy"
-                                className="h-full w-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
-                              />
-                              <div className="absolute inset-0 bg-gradient-to-t from-slate-950/92 via-slate-950/45 to-slate-950/15" />
-                            </>
-                          )}
-                        </div>
-
-                        {/* Top Tag Pill (translateZ 40px) */}
-                        <div className="relative z-20 flex items-center justify-between gap-2 [transform-style:preserve-3d]">
-                          <span
-                            className={`ca-tag inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold shadow-xs ${hasPreview
-                              ? "border-white/20 bg-slate-950/70 text-white backdrop-blur-md"
-                              : "border-[var(--line)] bg-[var(--surface-strong)] text-[var(--ink)]"
-                              }`}
-                          >
-                            <RenderTemplateIcon
-                              icon={tpl.icon}
-                              className={`h-3 w-3 ${hasPreview ? "text-indigo-300" : "text-[var(--violet)]"}`}
-                            />
-                            <span>{tpl.badge}</span>
-                          </span>
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${hasPreview
-                              ? "border border-white/15 bg-slate-950/70 text-white/90 backdrop-blur-md"
-                              : "bg-[var(--surface-strong)] text-[var(--muted)]"
-                              }`}
-                          >
-                            {tpl.presetConfig?.aspectRatio || "Image"}
-                          </span>
-                        </div>
-
-                        {/* Title & Description (translateZ 50px) */}
-                        <div className="relative z-20 mt-auto [transform-style:preserve-3d]">
+                          {/* Inner clipped preview image / gradient layer so .ca-card preserves 3D depth */}
                           <div
-                            className={`text-[10px] font-semibold uppercase tracking-wider ${hasPreview ? "text-indigo-200" : "text-[var(--violet)]"
+                            aria-hidden="true"
+                            style={hasPreview ? undefined : { background: cardGradient }}
+                            className={`pointer-events-none absolute inset-0 overflow-hidden rounded-[26px] border ${isSelected
+                              ? "border-[#4f46e5] shadow-[0_22px_50px_-14px_rgba(79,70,229,0.35)]"
+                              : "border-[var(--line)] shadow-[var(--shadow-glass)]"
                               }`}
                           >
-                            {tpl.category}
+                            {tpl.previewUrl && (
+                              <>
+                                <img
+                                  src={tpl.previewUrl}
+                                  alt=""
+                                  loading="lazy"
+                                  className="h-full w-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
+                                />
+                                <div className="absolute inset-0 bg-gradient-to-t from-slate-950/92 via-slate-950/45 to-slate-950/15" />
+                              </>
+                            )}
                           </div>
-                          <h4
-                            className={`ca-title font-display mt-1 text-base font-bold leading-snug ${hasPreview ? "text-white drop-shadow-sm" : "text-[var(--ink)]"
-                              }`}
-                          >
-                            {tpl.title}
-                          </h4>
-                          <p
-                            className={`ca-desc mt-1.5 line-clamp-2 text-xs leading-relaxed ${hasPreview ? "text-white/80" : "text-[var(--muted)]"
-                              }`}
-                          >
-                            {tpl.description}
-                          </p>
-                          <div className="mt-3 flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1 rounded-full bg-[#4f46e5] px-3 py-1 text-[10px] font-semibold text-white shadow-sm transition group-hover:bg-[#4338ca]">
-                              {isSelected ? "Selected ✓" : "Use Template →"}
+
+                          {/* Top Tag Pill */}
+                          <div className="relative z-20 flex items-center justify-between gap-2 [transform-style:preserve-3d]">
+                            <span
+                              className={`ca-tag inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold shadow-xs ${hasPreview
+                                ? "border-white/20 bg-slate-950/70 text-white backdrop-blur-md"
+                                : "border-[var(--line)] bg-[var(--surface-strong)] text-[var(--ink)]"
+                                }`}
+                            >
+                              <RenderTemplateIcon
+                                icon={tpl.icon}
+                                className={`h-3 w-3 ${hasPreview ? "text-indigo-300" : "text-[var(--violet)]"}`}
+                              />
+                              <span>{tpl.badge}</span>
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${hasPreview
+                                ? "border border-white/15 bg-slate-950/70 text-white/90 backdrop-blur-md"
+                                : "bg-[var(--surface-strong)] text-[var(--muted)]"
+                                }`}
+                            >
+                              {tpl.presetConfig?.aspectRatio || "Image"}
                             </span>
                           </div>
-                        </div>
 
-                        {!hasPreview && <span className="ca-orb" aria-hidden="true" />}
-                      </Tilt3DPresetCard>
-                    );
-                  })}
-                </div>
+                          {/* Title & Description */}
+                          <div className="relative z-20 mt-auto [transform-style:preserve-3d]">
+                            <div
+                              className={`text-[10px] font-semibold uppercase tracking-wider ${hasPreview ? "text-indigo-200" : "text-[var(--violet)]"
+                                }`}
+                            >
+                              {tpl.category}
+                            </div>
+                            <h4
+                              className={`ca-title font-display mt-1 text-base font-bold leading-snug ${hasPreview ? "text-white drop-shadow-sm" : "text-[var(--ink)]"
+                                }`}
+                            >
+                              {tpl.title}
+                            </h4>
+                            <p
+                              className={`ca-desc mt-1.5 line-clamp-2 text-xs leading-relaxed ${hasPreview ? "text-white/80" : "text-[var(--muted)]"
+                                }`}
+                            >
+                              {tpl.description}
+                            </p>
+                            <div className="mt-3 flex items-center justify-between">
+                              <span className="inline-flex items-center gap-1 rounded-full bg-[#4f46e5] px-3 py-1 text-[10px] font-semibold text-white shadow-sm transition group-hover:bg-[#4338ca]">
+                                {isSelected ? "Selected ✓" : "Use Template →"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {!hasPreview && <span className="ca-orb" aria-hidden="true" />}
+                        </Tilt3DPresetCard>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="ca-grid prism-preset-grid">
+                    {filteredSkills.map((skill, idx) => {
+                      const isSelected = activeSkill?.id === skill.id;
+                      const cardGradient = PRESET_HUES[idx % PRESET_HUES.length];
+                      const hasPreview = Boolean(skill.previewUrl);
+                      return (
+                        <Tilt3DPresetCard
+                          key={`${selectedSkillCategory}-${skill.id}`}
+                          maxTilt={11}
+                          scale={1.04}
+                          onClick={() => setDetailSkill(skill)}
+                          ariaPressed={isSelected}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setDetailSkill(skill);
+                            }
+                          }}
+                          className="ca-card prism-preset-card group relative flex cursor-pointer flex-col justify-between rounded-[26px] p-5 transition-[box-shadow]"
+                        >
+                          <div
+                            aria-hidden="true"
+                            style={hasPreview ? undefined : { background: cardGradient }}
+                            className={`pointer-events-none absolute inset-0 overflow-hidden rounded-[26px] border ${isSelected
+                              ? "border-[#4f46e5] shadow-[0_22px_50px_-14px_rgba(79,70,229,0.42)]"
+                              : "border-[var(--line)] shadow-[var(--shadow-glass)]"
+                              }`}
+                          >
+                            {skill.previewUrl && (
+                              <>
+                                <img
+                                  src={skill.previewUrl}
+                                  alt=""
+                                  loading="lazy"
+                                  className="h-full w-full object-cover object-center transition-transform duration-500 ease-out group-hover:scale-105"
+                                />
+                                <div className="absolute inset-0 bg-gradient-to-t from-slate-950/92 via-slate-950/45 to-slate-950/15" />
+                              </>
+                            )}
+                          </div>
+
+                          <div className="relative z-20 flex items-center justify-between gap-2 [transform-style:preserve-3d]">
+                            <span
+                              className={`ca-tag inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold shadow-xs ${hasPreview
+                                ? "border-white/20 bg-slate-950/70 text-white backdrop-blur-md"
+                                : "border-[var(--line)] bg-[var(--surface-strong)] text-[var(--ink)]"
+                                }`}
+                            >
+                              <RenderTemplateIcon
+                                icon={skill.icon}
+                                className={`h-3 w-3 ${hasPreview ? "text-indigo-300" : "text-[var(--violet)]"}`}
+                              />
+                              <span>Skill</span>
+                            </span>
+                            {skill.defaultConfig?.aspectRatio && (
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${hasPreview
+                                  ? "border border-white/15 bg-slate-950/70 text-white/90 backdrop-blur-md"
+                                  : "bg-[var(--surface-strong)] text-[var(--muted)]"
+                                  }`}
+                              >
+                                {String(skill.defaultConfig.aspectRatio)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="relative z-20 mt-auto [transform-style:preserve-3d]">
+                            <div
+                              className={`text-[10px] font-semibold uppercase tracking-wider ${hasPreview ? "text-indigo-200" : "text-[var(--violet)]"
+                                }`}
+                            >
+                              {skill.category}
+                            </div>
+                            <h4
+                              className={`ca-title font-display mt-1 text-base font-bold leading-snug ${hasPreview ? "text-white drop-shadow-sm" : "text-[var(--ink)]"
+                                }`}
+                            >
+                              {skill.name}
+                            </h4>
+                            <p
+                              className={`ca-desc mt-1.5 line-clamp-2 text-xs leading-relaxed ${hasPreview ? "text-white/80" : "text-[var(--muted)]"
+                                }`}
+                            >
+                              {skill.description}
+                            </p>
+                            <div className="mt-3 flex items-center justify-between">
+                              <span className="inline-flex items-center gap-1 rounded-full bg-[#4f46e5] px-3 py-1 text-[10px] font-semibold text-white shadow-sm transition group-hover:bg-[#4338ca]">
+                                {isSelected ? "Active in Chat ✓" : "View Skill →"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {!hasPreview && <span className="ca-orb" aria-hidden="true" />}
+                        </Tilt3DPresetCard>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
             </div>
           ) : (
@@ -1891,19 +2310,51 @@ export default function Home() {
                   <div key={t.key} className="animate-fade-up space-y-3">
                     <div className="ml-auto w-fit max-w-[85%] rounded-2xl border border-[#4f46e5]/25 bg-[#4f46e5]/10 px-4 py-2.5 text-[var(--ink)] shadow-xs backdrop-blur-md">
                       {mediaAtt?.kind === "image" && (
-                        <img
-                          src={mediaAtt.url}
-                          alt="reference"
-                          className="mb-2 max-h-40 rounded-xl ring-1 ring-[var(--line)]"
-                        />
+                        <div className="mb-2 space-y-1.5">
+                          <img
+                            src={mediaAtt.url}
+                            alt={mediaAtt.role === "edit" ? "edit target" : "reference"}
+                            className="max-h-40 rounded-xl ring-1 ring-[var(--line)]"
+                          />
+                          <div className="flex items-center gap-2 text-[11px]">
+                            {mediaAtt.role === "edit" && (
+                              <span className="rounded-full bg-[#4f46e5]/15 px-2 py-0.5 font-semibold text-[var(--violet)]">
+                                Editing
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => attachAssetForEdit(mediaAtt)}
+                              className="rounded-full border border-[var(--line)] bg-[var(--surface)] px-2.5 py-0.5 font-semibold text-[var(--ink)] transition hover:border-[#4f46e5]/50 hover:text-[var(--violet)]"
+                            >
+                              ✎ Edit
+                            </button>
+                          </div>
+                        </div>
                       )}
                       {mediaAtt?.kind === "video" && (
-                        <video
-                          src={mediaAtt.url}
-                          controls
-                          playsInline
-                          className="mb-2 max-h-44 rounded-xl ring-1 ring-[var(--line)]"
-                        />
+                        <div className="mb-2 space-y-1.5">
+                          <video
+                            src={mediaAtt.url}
+                            controls
+                            playsInline
+                            className="max-h-44 rounded-xl ring-1 ring-[var(--line)]"
+                          />
+                          <div className="flex items-center gap-2 text-[11px]">
+                            {mediaAtt.role === "edit" && (
+                              <span className="rounded-full bg-[#4f46e5]/15 px-2 py-0.5 font-semibold text-[var(--violet)]">
+                                Editing
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => attachAssetForEdit(mediaAtt)}
+                              className="rounded-full border border-[var(--line)] bg-[var(--surface)] px-2.5 py-0.5 font-semibold text-[var(--ink)] transition hover:border-[#4f46e5]/50 hover:text-[var(--violet)]"
+                            >
+                              ✎ Edit
+                            </button>
+                          </div>
+                        </div>
                       )}
                       {mediaAtt?.kind === "url" && (
                         <a
@@ -1935,6 +2386,7 @@ export default function Home() {
                       themeMode={theme}
                       interactive={i === turns.length - 1 && !busy}
                       activeStream={i === turns.length - 1 && busy}
+                      onEditAsset={attachAssetForEdit}
                       onAnswer={(req, answer) => {
                         const chatId = activeChatId ?? crypto.randomUUID();
                         if (!activeChatId) setStoredActiveChatId(chatId);
@@ -2008,10 +2460,39 @@ export default function Home() {
         onCloseAddModalTrigger={() => setAddAssetModalOpen(false)}
       />
 
+      <SkillDetailsModal
+        skill={detailSkill}
+        isActive={Boolean(detailSkill && activeSkill?.id === detailSkill.id)}
+        onClose={() => setDetailSkill(null)}
+        onSelectSkill={(skill) => {
+          setActiveSkill(skill);
+          setSkillRulesExpanded(false);
+          if (skill) handleMediaModeChange(skill.mediaType);
+          requestAnimationFrame(() => promptRef.current?.focus());
+        }}
+      />
+
+      <SkillPickerModal
+        open={skillModalOpen}
+        mediaType={catalogMediaType}
+        skills={skillsCatalog}
+        activeSkillId={activeSkill?.id}
+        onMediaTypeChange={(next) => handleMediaModeChange(next)}
+        onClose={() => setSkillModalOpen(false)}
+        onSelectSkill={(skill) => {
+          setActiveSkill(skill);
+          setSkillRulesExpanded(false);
+          if (skill) handleMediaModeChange(skill.mediaType);
+          requestAnimationFrame(() => promptRef.current?.focus());
+        }}
+      />
+
       <TemplateLibraryModal
         open={libraryModalOpen}
+        mediaType={catalogMediaType}
         templates={templatesCatalog}
         activeTemplateId={activeTemplate?.id}
+        onMediaTypeChange={(next) => handleMediaModeChange(next)}
         onClose={() => setLibraryModalOpen(false)}
         onSelectTemplate={(tpl) => selectTemplate(tpl)}
       />
@@ -2036,11 +2517,11 @@ export default function Home() {
               const next = pendingCreate;
               setPendingCreate(null);
               setStoredActiveChatId(undefined);
-              send(next.text, next.baseTurnsList, next.overrideAttachment, {
-                ...next.extraOptions,
-                bypassAuthCheck: true,
-                overrideAuthUser: user,
-              });
+              setPrompt((prev) => prev || next.text);
+              if (next.overrideAttachment) {
+                setAttachment(next.overrideAttachment);
+              }
+              requestAnimationFrame(() => promptRef.current?.focus());
             } else {
               performNewChat();
             }
@@ -2069,6 +2550,22 @@ export default function Home() {
           });
         }}
       />
+
+      <UserMediaModal
+        open={Boolean(authUser && userMediaModalOpen)}
+        onClose={() => setUserMediaModalOpen(false)}
+        onSelectForEdit={attachAssetForEdit}
+        onSelectForReference={(item) => {
+          const nextKind = item.kind === "video" ? "video" : "image";
+          handleMediaModeChange(nextKind);
+          setAttachment({
+            ...item,
+            kind: nextKind,
+            role: "reference",
+          });
+          requestAnimationFrame(() => promptRef.current?.focus());
+        }}
+      />
     </div>
   );
 }
@@ -2078,6 +2575,7 @@ function AgentTurn({
   themeMode,
   interactive,
   activeStream,
+  onEditAsset,
   onAnswer,
   onRetry,
 }: {
@@ -2085,6 +2583,7 @@ function AgentTurn({
   themeMode: "light" | "dark";
   interactive: boolean;
   activeStream: boolean;
+  onEditAsset: (item: AttachmentItem) => void;
   onAnswer: (req: AgentInputRequest, answer: AgentAnswer) => void;
   onRetry: () => void;
 }) {
@@ -2159,9 +2658,31 @@ function AgentTurn({
       {artifacts.length > 0 && (
         <div className="grid gap-3 sm:grid-cols-2">
           {artifacts.flatMap((a) =>
-            (Array.isArray(a.files) ? a.files : []).map((f) => (
-              <Media key={a.id + f.url} url={f.url} mime={f.mime} mediaType={a.mediaType} />
-            )),
+            (Array.isArray(a.files) ? a.files : []).map((f) =>
+              f.mode === "edit" && f.sourceAssetId ? (
+                <BeforeAfter
+                  key={a.id + f.url}
+                  beforeUrl={f.sourceUrl || `/api/media/${f.sourceAssetId}`}
+                  afterUrl={f.url}
+                  mime={f.mime}
+                  mediaType={a.mediaType}
+                  mediaId={f.mediaId ?? undefined}
+                  falUrl={f.falUrl ?? undefined}
+                  sourceAssetId={f.sourceAssetId ?? undefined}
+                  onEdit={onEditAsset}
+                />
+              ) : (
+                <Media
+                  key={a.id + f.url}
+                  url={f.url}
+                  mime={f.mime}
+                  mediaType={a.mediaType}
+                  mediaId={f.mediaId ?? undefined}
+                  falUrl={f.falUrl ?? undefined}
+                  onEdit={onEditAsset}
+                />
+              ),
+            ),
           )}
         </div>
       )}
@@ -2194,7 +2715,21 @@ function AgentTurn({
   );
 }
 
-function Media({ url, mime, mediaType }: { url: string; mime: string; mediaType: string | null }) {
+function Media({
+  url,
+  mime,
+  mediaType,
+  mediaId,
+  falUrl,
+  onEdit,
+}: {
+  url: string;
+  mime: string;
+  mediaType: string | null;
+  mediaId?: string;
+  falUrl?: string;
+  onEdit?: (item: AttachmentItem) => void;
+}) {
   const [downloading, setDownloading] = useState(false);
   const kind = mediaType ?? mime.split("/")[0];
   const box = "animate-spring-pop prism-glass group overflow-hidden rounded-[26px] transition hover:-translate-y-0.5 hover:border-[#4f46e5]/45";
@@ -2227,19 +2762,40 @@ function Media({ url, mime, mediaType }: { url: string; mime: string; mediaType:
   }
 
   const actionsBar = (
-    <div className="flex items-center justify-between gap-2 border-t border-[var(--line)] px-3.5 py-2.5 text-xs">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] px-3.5 py-2.5 text-xs">
       <a href={url} target="_blank" rel="noreferrer" className="font-medium text-[var(--muted)] transition hover:text-[var(--violet)]">
         Open ↗
       </a>
-      <button
-        type="button"
-        onClick={handleDownload}
-        disabled={downloading}
-        className="inline-flex items-center gap-1.5 rounded-full bg-[#4f46e5] px-3 py-1 font-semibold text-white shadow-xs transition hover:-translate-y-0.5 hover:bg-[#4338ca] disabled:opacity-50"
-      >
-        <DownloadIcon className="h-3.5 w-3.5" />
-        <span>{downloading ? "Downloading…" : "Download"}</span>
-      </button>
+      <div className="flex items-center gap-2">
+        {onEdit && (kind === "image" || kind === "video") && (
+          <button
+            type="button"
+            onClick={() =>
+              onEdit({
+                url,
+                falUrl,
+                mediaId,
+                kind,
+                role: "edit",
+                name: kind === "video" ? "Generated video" : "Generated image",
+                mime,
+              })
+            }
+            className="inline-flex items-center gap-1 rounded-full border border-[var(--line)] bg-[var(--surface)] px-3 py-1 font-semibold text-[var(--ink)] transition hover:-translate-y-0.5 hover:border-[#4f46e5]/50 hover:text-[var(--violet)]"
+          >
+            <span>✎ Edit</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={handleDownload}
+          disabled={downloading}
+          className="inline-flex items-center gap-1.5 rounded-full bg-[#4f46e5] px-3 py-1 font-semibold text-white shadow-xs transition hover:-translate-y-0.5 hover:bg-[#4338ca] disabled:opacity-50"
+        >
+          <DownloadIcon className="h-3.5 w-3.5" />
+          <span>{downloading ? "Downloading…" : "Download"}</span>
+        </button>
+      </div>
     </div>
   );
 
@@ -2455,6 +3011,7 @@ function LinkIcon({ className }: { className?: string }) {
 }
 
 function ModelSelector({
+  mediaType,
   imageModel,
   videoModel,
   onImageChange,
@@ -2462,6 +3019,7 @@ function ModelSelector({
   direction = "down",
   compact = false,
 }: {
+  mediaType: MediaScope;
   imageModel?: string;
   videoModel?: string;
   onImageChange: (id: string) => void;
@@ -2470,13 +3028,10 @@ function ModelSelector({
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [tab, setTab] = useState<"image" | "video">(
-    videoModel && !imageModel ? "video" : "image",
-  );
   const rootRef = useRef<HTMLDivElement>(null);
 
-  const selectedImage = IMAGE_MODELS.find((m) => m.id === imageModel) ?? null;
-  const selectedVideo = VIDEO_MODELS.find((m) => m.id === videoModel) ?? null;
+  const selectedImage = IMAGE_MODELS.find((m) => m.id === imageModel) ?? IMAGE_MODELS[0];
+  const selectedVideo = VIDEO_MODELS.find((m) => m.id === videoModel) ?? VIDEO_MODELS[0];
 
   useEffect(() => {
     if (!open) return;
@@ -2506,24 +3061,20 @@ function ModelSelector({
     return "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)]";
   };
 
-  const activeKind = selectedVideo && !selectedImage ? "Video" : selectedImage ? "Image" : null;
-  const activeName = selectedImage
-    ? splitLabel(selectedImage.label).name
-    : selectedVideo
+  const activeKind = mediaType === "video" ? "Video" : "Image";
+  const activeName =
+    mediaType === "video"
       ? splitLabel(selectedVideo.label).name
-      : "Select model";
+      : splitLabel(selectedImage.label).name;
 
   return (
     <div ref={rootRef} className="relative">
       <button
         type="button"
-        onClick={() => {
-          setTab(videoModel && !imageModel ? "video" : "image");
-          setOpen((v) => !v);
-        }}
+        onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         aria-haspopup="listbox"
-        title="Select image or video model"
+        title={mediaType === "video" ? "Select video model" : "Select image model"}
         className={`group flex items-center gap-1.5 rounded-full border backdrop-blur-xl transition-all duration-200 sm:gap-2 ${compact ? "h-8 px-2.5 text-[11px]" : "h-8 px-2.5 text-xs sm:h-9 sm:px-3 sm:text-sm"
           } ${open
             ? "border-[#4f46e5] bg-[var(--surface-strong)] text-[var(--ink)] shadow-md"
@@ -2537,11 +3088,9 @@ function ModelSelector({
             }`}
         />
         <span className="max-w-[105px] truncate font-medium min-[420px]:max-w-[140px] sm:max-w-none">{activeName}</span>
-        {activeKind && (
-          <span className="hidden rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[var(--muted)] sm:inline">
-            {activeKind}
-          </span>
-        )}
+        <span className="hidden rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[var(--muted)] sm:inline">
+          {activeKind}
+        </span>
         <svg
           viewBox="0 0 20 20"
           fill="none"
@@ -2556,39 +3105,20 @@ function ModelSelector({
       {open && (
         <div
           role="listbox"
-          aria-label="Image and video models"
+          aria-label={mediaType === "video" ? "Video models" : "Image models"}
           className={`prism-glass-strong studio-scroll z-50 max-h-[70vh] overflow-y-auto rounded-2xl p-2 ${direction === "up"
             ? "animate-pop-in absolute left-0 bottom-10 w-[min(20rem,calc(100vw-2.5rem))] sm:left-auto sm:right-0"
             : "animate-pop-down absolute left-0 top-10 w-[min(20rem,calc(100vw-2.5rem))] sm:left-auto sm:right-0 sm:top-11 sm:w-80"
             }`}
         >
-          <div className="mb-2 grid grid-cols-2 gap-1 rounded-xl border border-[var(--line)] bg-[var(--surface-subtle)] p-1">
-            <button
-              type="button"
-              onClick={() => setTab("image")}
-              className={`rounded-lg py-1 text-xs font-semibold transition ${tab === "image"
-                ? "bg-[#4f46e5] text-white shadow-xs"
-                : "text-[var(--muted)] hover:text-[var(--ink)]"
-                }`}
-            >
-              Image Model
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("video")}
-              className={`rounded-lg py-1 text-xs font-semibold transition ${tab === "video"
-                ? "bg-[var(--ink)] text-[var(--bg)] shadow-xs"
-                : "text-[var(--muted)] hover:text-[var(--ink)]"
-                }`}
-            >
-              Video Model
-            </button>
+          <div className="mb-1.5 px-2 pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+            {mediaType === "video" ? "Video Models" : "Image Models"}
           </div>
 
-          {tab === "image" ? (
+          {mediaType === "image" ? (
             <div className="space-y-1">
               {IMAGE_MODELS.map((m) => {
-                const active = m.id === selectedImage?.id;
+                const active = m.id === selectedImage.id;
                 const { tier, name } = splitLabel(m.label);
                 const rate = resolveModelCreditRate(m.id, "image");
                 return (
@@ -2633,7 +3163,7 @@ function ModelSelector({
           ) : (
             <div className="space-y-1">
               {VIDEO_MODELS.map((m) => {
-                const active = m.id === selectedVideo?.id;
+                const active = m.id === selectedVideo.id;
                 const { tier, name } = splitLabel(m.label);
                 const rate = resolveModelCreditRate(m.id, "video");
                 return (

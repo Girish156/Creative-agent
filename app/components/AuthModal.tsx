@@ -82,7 +82,7 @@ export function AuthModal({
               </h2>
               <p className="text-xs text-[var(--muted)]">
                 {reason === "create"
-                  ? "Sign in to generate images & videos with your prompt."
+                  ? "Sign in first, then click Generate to run your prompt."
                   : "Access creations, templates, and credits."}
               </p>
             </div>

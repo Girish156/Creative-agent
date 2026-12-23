@@ -2,12 +2,16 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { isMissingUserIdColumnError, recordUserOwnedChatId } from "@/lib/auth";
 import { getSupabaseServerClient } from "@/lib/supabase";
 import {
+  BUILTIN_AGENT_SKILLS,
   BUILTIN_IMAGE_TEMPLATES,
   sanitizeAssetHandle,
+  type AgentSkill,
   type AgentTemplate,
+  type MediaScope,
   type ProjectAsset,
   type ProjectAssetMetadata,
   type ProjectAssetType,
+  type SkillDefaultConfig,
   type TemplateIconName,
   type WorkflowRunRecord,
   type WorkflowRunStatus,
@@ -16,11 +20,30 @@ import {
   type WorkflowStepStatus,
 } from "@/lib/templates-types";
 
+type AgentSkillRow = {
+  id: string;
+  slug: string;
+  name: string;
+  category: string;
+  media_type?: MediaScope | null;
+  description: string;
+  preview_url?: string | null;
+  icon: string | null;
+  system_instruction: string;
+  rules: unknown;
+  workflow_steps: unknown;
+  default_config: unknown;
+  is_system: boolean;
+  is_active: boolean;
+  sort_order: number;
+};
+
 type AgentTemplateRow = {
   id: string;
   slug: string;
   title: string;
   category: string;
+  media_type?: MediaScope | null;
   description: string | null;
   preview_url: string | null;
   tags: string[] | null;
@@ -49,6 +72,7 @@ type WorkflowRunRow = {
   id: string;
   project_id: string;
   turn_key: string | null;
+  skill_id?: string | null;
   template_id: string | null;
   status: WorkflowRunStatus;
   resolved_inputs: unknown;
@@ -74,16 +98,59 @@ const BUILTIN_PREVIEW_BY_SLUG = new Map(
   BUILTIN_IMAGE_TEMPLATES.filter((t) => Boolean(t.previewUrl)).map((t) => [t.slug, t.previewUrl]),
 );
 
+const BUILTIN_SKILL_PREVIEW_BY_SLUG = new Map(
+  BUILTIN_AGENT_SKILLS.filter((s) => Boolean(s.previewUrl)).map((s) => [s.slug, s.previewUrl]),
+);
+
+const BUILTIN_SKILL_MEDIA_BY_SLUG = new Map(
+  BUILTIN_AGENT_SKILLS.map((s) => [s.slug, s.mediaType]),
+);
+
+const BUILTIN_TEMPLATE_MEDIA_BY_SLUG = new Map(
+  BUILTIN_IMAGE_TEMPLATES.map((t) => [t.slug, t.mediaType]),
+);
+
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function mapSkillRow(row: AgentSkillRow): AgentSkill {
+  const inferredMedia: MediaScope =
+    row.media_type === "video" || row.media_type === "image"
+      ? row.media_type
+      : BUILTIN_SKILL_MEDIA_BY_SLUG.get(row.slug) ??
+        (/video|ugc|story|social/i.test(row.category) ? "video" : "image");
+  return {
+    id: row.id,
+    slug: row.slug,
+    name: row.name,
+    category: row.category,
+    mediaType: inferredMedia,
+    description: row.description,
+    previewUrl: row.preview_url || BUILTIN_SKILL_PREVIEW_BY_SLUG.get(row.slug) || null,
+    icon: (row.icon as TemplateIconName) || "sparkles",
+    systemInstruction: row.system_instruction,
+    rules: Array.isArray(row.rules) ? row.rules.filter((r): r is string => typeof r === "string") : [],
+    workflowSteps: Array.isArray(row.workflow_steps) ? (row.workflow_steps as WorkflowStepDef[]) : [],
+    defaultConfig: isObj(row.default_config) ? (row.default_config as SkillDefaultConfig) : {},
+    isSystem: row.is_system,
+    isActive: row.is_active ?? true,
+    sortOrder: row.sort_order ?? 0,
+  };
+}
+
 function mapTemplateRow(row: AgentTemplateRow): AgentTemplate {
+  const inferredMedia: MediaScope =
+    row.media_type === "video" || row.media_type === "image"
+      ? row.media_type
+      : BUILTIN_TEMPLATE_MEDIA_BY_SLUG.get(row.slug) ??
+        (/video|ugc|motion|reveal|reel|story/i.test(row.category) ? "video" : "image");
   return {
     id: row.id,
     slug: row.slug,
     title: row.title,
     category: row.category,
+    mediaType: inferredMedia,
     description: row.description || "",
     previewUrl: row.preview_url || BUILTIN_PREVIEW_BY_SLUG.get(row.slug) || null,
     tags: Array.isArray(row.tags) ? row.tags : [],
@@ -191,6 +258,52 @@ export async function ensureChatExists(
   }
 }
 
+export async function listAgentSkills(): Promise<{
+  skills: AgentSkill[];
+  source: "supabase" | "fallback";
+  error?: string;
+}> {
+  const supabase = getSupabaseServerClient();
+  if (!supabase) {
+    return { skills: BUILTIN_AGENT_SKILLS, source: "fallback" };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from("agent_skills")
+      .select("*")
+      .eq("is_active", true)
+      .order("sort_order", { ascending: true })
+      .order("created_at", { ascending: true });
+
+    if (error) {
+      return {
+        skills: BUILTIN_AGENT_SKILLS,
+        source: "fallback",
+        error: error.message,
+      };
+    }
+
+    const dbSkills = ((data ?? []) as AgentSkillRow[]).map(mapSkillRow);
+    return {
+      skills: dbSkills.length > 0 ? dbSkills : BUILTIN_AGENT_SKILLS,
+      source: dbSkills.length > 0 ? "supabase" : "fallback",
+    };
+  } catch (err) {
+    return {
+      skills: BUILTIN_AGENT_SKILLS,
+      source: "fallback",
+      error: err instanceof Error ? err.message : "Database lookup failed",
+    };
+  }
+}
+
+export async function findSkillByIdOrSlug(skillIdOrSlug?: string | null): Promise<AgentSkill | null> {
+  if (!skillIdOrSlug) return null;
+  const { skills } = await listAgentSkills();
+  return skills.find((s) => s.id === skillIdOrSlug || s.slug === skillIdOrSlug) ?? null;
+}
+
 export async function listImageTemplates(): Promise<{
   templates: AgentTemplate[];
   source: "supabase" | "fallback";
@@ -217,8 +330,11 @@ export async function listImageTemplates(): Promise<{
     }
 
     const dbTemplates = ((data ?? []) as AgentTemplateRow[]).map(mapTemplateRow);
+    const dbSlugs = new Set(dbTemplates.map((t) => t.slug));
+    const missingBuiltins = BUILTIN_IMAGE_TEMPLATES.filter((t) => !dbSlugs.has(t.slug));
+    const mergedTemplates = [...dbTemplates, ...missingBuiltins].sort((a, b) => a.sortOrder - b.sortOrder);
     return {
-      templates: dbTemplates.length > 0 ? dbTemplates : BUILTIN_IMAGE_TEMPLATES,
+      templates: mergedTemplates.length > 0 ? mergedTemplates : BUILTIN_IMAGE_TEMPLATES,
       source: dbTemplates.length > 0 ? "supabase" : "fallback",
     };
   } catch (err) {
@@ -314,6 +430,7 @@ export async function createWorkflowRunWithSteps(input: {
   projectId: string;
   userId?: string | null;
   turnKey: string;
+  skill?: AgentSkill | null;
   template: AgentTemplate | null;
   status: WorkflowRunStatus;
   resolvedInputs: Record<string, unknown>;
@@ -322,6 +439,7 @@ export async function createWorkflowRunWithSteps(input: {
   const supabase = getSupabaseServerClient();
   const now = new Date().toISOString();
 
+  let dbSkillId: string | null = input.skill?.id ?? null;
   let dbTemplateId: string | null = input.template?.id ?? null;
 
   if (supabase) {
@@ -333,6 +451,15 @@ export async function createWorkflowRunWithSteps(input: {
         input.userId,
       );
 
+      if (dbSkillId) {
+        const { data: sk } = await supabase
+          .from("agent_skills")
+          .select("id")
+          .eq("id", dbSkillId)
+          .maybeSingle();
+        if (!sk) dbSkillId = null;
+      }
+
       if (dbTemplateId) {
         const { data: tpl } = await supabase
           .from("agent_templates")
@@ -342,12 +469,13 @@ export async function createWorkflowRunWithSteps(input: {
         if (!tpl) dbTemplateId = null;
       }
 
-      const { data: runRow, error: runErr } = await supabase
+      let { data: runRow, error: runErr } = await supabase
         .from("agent_workflow_runs")
         .insert({
           project_id: input.projectId,
           user_id: input.userId ?? null,
           turn_key: input.turnKey,
+          skill_id: dbSkillId,
           template_id: dbTemplateId,
           status: input.status,
           resolved_inputs: input.resolvedInputs,
@@ -355,6 +483,24 @@ export async function createWorkflowRunWithSteps(input: {
         })
         .select("*")
         .single();
+
+      if (runErr && /skill_id/i.test(runErr.message ?? "")) {
+        const retry = await supabase
+          .from("agent_workflow_runs")
+          .insert({
+            project_id: input.projectId,
+            user_id: input.userId ?? null,
+            turn_key: input.turnKey,
+            template_id: dbTemplateId,
+            status: input.status,
+            resolved_inputs: input.resolvedInputs,
+            current_step_index: 0,
+          })
+          .select("*")
+          .single();
+        runRow = retry.data;
+        runErr = retry.error;
+      }
 
       if (!runErr && runRow) {
         const typedRun = runRow as WorkflowRunRow;
@@ -378,6 +524,8 @@ export async function createWorkflowRunWithSteps(input: {
           id: typedRun.id,
           projectId: typedRun.project_id,
           turnKey: typedRun.turn_key,
+          skillId: input.skill?.id ?? typedRun.skill_id ?? null,
+          skillName: input.skill?.name ?? null,
           templateId: input.template?.id ?? null,
           templateTitle: input.template?.title ?? null,
           status: typedRun.status,
@@ -398,6 +546,8 @@ export async function createWorkflowRunWithSteps(input: {
     id: fallbackRunId,
     projectId: input.projectId,
     turnKey: input.turnKey,
+    skillId: input.skill?.id ?? null,
+    skillName: input.skill?.name ?? null,
     templateId: input.template?.id ?? null,
     templateTitle: input.template?.title ?? null,
     status: input.status,
@@ -529,7 +679,7 @@ export async function loadWorkflowRunByStepOrId(params: {
     }
     if (!targetRunId) return null;
 
-    const [{ data: runRow }, { data: stepRows }, { templates }] = await Promise.all([
+    const [{ data: runRow }, { data: stepRows }, { templates }, { skills }] = await Promise.all([
       supabase.from("agent_workflow_runs").select("*").eq("id", targetRunId).maybeSingle(),
       supabase
         .from("agent_workflow_steps")
@@ -537,20 +687,28 @@ export async function loadWorkflowRunByStepOrId(params: {
         .eq("run_id", targetRunId)
         .order("step_index", { ascending: true }),
       listImageTemplates(),
+      listAgentSkills(),
     ]);
 
     if (!runRow) return null;
     const typedRun = runRow as WorkflowRunRow;
+    const resolvedInputs = isObj(typedRun.resolved_inputs) ? typedRun.resolved_inputs : {};
+    const resolvedSkillRef =
+      typedRun.skill_id ??
+      (typeof resolvedInputs.skillId === "string" ? resolvedInputs.skillId : null);
+    const skill = resolvedSkillRef ? skills.find((s) => s.id === resolvedSkillRef || s.slug === resolvedSkillRef) : null;
     const template = typedRun.template_id ? templates.find((t) => t.id === typedRun.template_id) : null;
 
     return {
       id: typedRun.id,
       projectId: typedRun.project_id,
       turnKey: typedRun.turn_key,
+      skillId: resolvedSkillRef ?? null,
+      skillName: skill?.name ?? (typeof resolvedInputs.skillName === "string" ? resolvedInputs.skillName : null),
       templateId: typedRun.template_id,
       templateTitle: template?.title ?? null,
       status: typedRun.status,
-      resolvedInputs: isObj(typedRun.resolved_inputs) ? typedRun.resolved_inputs : {},
+      resolvedInputs,
       currentStepIndex: typedRun.current_step_index,
       steps: ((stepRows ?? []) as WorkflowStepRow[]).map(mapStepRow),
       createdAt: typedRun.created_at,
@@ -566,13 +724,14 @@ export async function listWorkflowRunsForProject(projectId: string): Promise<Wor
   if (!supabase || !projectId) return [];
 
   try {
-    const [{ data: runRows, error }, { templates }] = await Promise.all([
+    const [{ data: runRows, error }, { templates }, { skills }] = await Promise.all([
       supabase
         .from("agent_workflow_runs")
         .select("*")
         .eq("project_id", projectId)
         .order("created_at", { ascending: true }),
       listImageTemplates(),
+      listAgentSkills(),
     ]);
 
     if (error || !runRows || runRows.length === 0) return [];
@@ -594,15 +753,22 @@ export async function listWorkflowRunsForProject(projectId: string): Promise<Wor
     }
 
     return typedRuns.map((r) => {
+      const resolvedInputs = isObj(r.resolved_inputs) ? r.resolved_inputs : {};
+      const resolvedSkillRef =
+        r.skill_id ??
+        (typeof resolvedInputs.skillId === "string" ? resolvedInputs.skillId : null);
+      const skill = resolvedSkillRef ? skills.find((s) => s.id === resolvedSkillRef || s.slug === resolvedSkillRef) : null;
       const template = r.template_id ? templates.find((t) => t.id === r.template_id) : null;
       return {
         id: r.id,
         projectId: r.project_id,
         turnKey: r.turn_key,
+        skillId: resolvedSkillRef ?? null,
+        skillName: skill?.name ?? (typeof resolvedInputs.skillName === "string" ? resolvedInputs.skillName : null),
         templateId: r.template_id,
         templateTitle: template?.title ?? null,
         status: r.status,
-        resolvedInputs: isObj(r.resolved_inputs) ? r.resolved_inputs : {},
+        resolvedInputs,
         currentStepIndex: r.current_step_index,
         steps: stepsByRun.get(r.id) ?? [],
         createdAt: r.created_at,

@@ -1,11 +1,14 @@
 import type { Snapshot } from "@/lib/fal";
 import type { ClarificationPayload, WorkflowRunRecord } from "@/lib/templates-types";
 
+export type AttachmentRole = "edit" | "reference";
+
 export type AttachmentItem = {
   url: string;
   falUrl?: string;
   mediaId?: string;
   kind: "image" | "video" | "url";
+  role?: AttachmentRole;
   name?: string;
   mime?: string;
 };

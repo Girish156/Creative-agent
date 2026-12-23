@@ -8,13 +8,23 @@ function readNumericField(obj: unknown, key: string): number | undefined {
   return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : undefined;
 }
 
+export type SnapshotArtifactFile = {
+  url: string;
+  mime: string;
+  mediaId?: string | null;
+  falUrl?: string;
+  mode?: "generate" | "reference" | "edit";
+  sourceAssetId?: string | null;
+  sourceUrl?: string | null;
+};
+
 export type SnapshotArtifact = {
   id: string;
   mediaType: "image" | "video" | "audio" | "3d" | null;
   width?: number;
   height?: number;
   durationSeconds?: number;
-  files: Array<{ url: string; mime: string }>;
+  files: SnapshotArtifactFile[];
 };
 
 export function toSnapshot(r: AgentResponseView) {

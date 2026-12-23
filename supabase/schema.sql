@@ -44,13 +44,42 @@ create index if not exists chat_turns_chat_position_idx
   on public.chat_turns (chat_id, position asc);
 
 -- ============================================================================
--- 2. Image Templates, Workflow Runs, Workflow Steps & Project Assets
+-- 2. Agent Skills (Rules), Image Templates, Workflow Runs/Steps & Project Assets
 -- ============================================================================
+create table if not exists public.agent_skills (
+  id uuid primary key default gen_random_uuid(),
+  slug text unique not null,
+  name text not null,
+  category text not null,
+  media_type text not null default 'image' check (media_type in ('image', 'video')),
+  description text not null,
+  preview_url text,
+  icon text not null default 'sparkles',
+  system_instruction text not null,
+  rules jsonb not null default '[]'::jsonb,
+  workflow_steps jsonb not null default '[]'::jsonb,
+  default_config jsonb not null default '{}'::jsonb,
+  is_system boolean not null default true,
+  created_by uuid references auth.users(id) on delete set null,
+  is_active boolean not null default true,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.agent_skills
+  add column if not exists preview_url text,
+  add column if not exists media_type text not null default 'image';
+
+create index if not exists agent_skills_category_sort_idx
+  on public.agent_skills (category, sort_order asc);
+
 create table if not exists public.agent_templates (
   id uuid primary key default gen_random_uuid(),
   slug text unique not null,
   title text not null,
   category text not null,
+  media_type text not null default 'image' check (media_type in ('image', 'video')),
   description text,
   preview_url text,
   tags text[] not null default '{}',
@@ -66,6 +95,9 @@ create table if not exists public.agent_templates (
   created_at timestamptz not null default now()
 );
 
+alter table public.agent_templates
+  add column if not exists media_type text not null default 'image';
+
 create index if not exists agent_templates_category_sort_idx
   on public.agent_templates (category, sort_order asc);
 
@@ -74,6 +106,7 @@ create table if not exists public.agent_workflow_runs (
   project_id text not null references public.chats(id) on delete cascade,
   turn_key text,
   user_id uuid references auth.users(id) on delete set null,
+  skill_id uuid references public.agent_skills(id) on delete set null,
   template_id uuid references public.agent_templates(id) on delete set null,
   status text not null default 'running' check (status in ('clarifying', 'running', 'completed', 'failed')),
   resolved_inputs jsonb not null default '{}'::jsonb,
@@ -81,6 +114,9 @@ create table if not exists public.agent_workflow_runs (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.agent_workflow_runs
+  add column if not exists skill_id uuid references public.agent_skills(id) on delete set null;
 
 create index if not exists agent_workflow_runs_project_idx
   on public.agent_workflow_runs (project_id, created_at desc);
@@ -134,6 +170,8 @@ create table if not exists public.media_assets (
   turn_key text,
   user_id uuid references auth.users(id) on delete set null,
   source text not null check (source in ('upload', 'generated')),
+  mode text not null default 'generate' check (mode in ('generate', 'reference', 'edit')),
+  source_asset_id uuid references public.media_assets(id) on delete set null,
   media_type text not null check (media_type in ('image', 'video', 'audio', 'file')),
   mime_type text not null,
   file_name text,
@@ -146,12 +184,20 @@ create table if not exists public.media_assets (
   created_at timestamptz not null default now()
 );
 
+alter table public.media_assets
+  add column if not exists mode text not null default 'generate' check (mode in ('generate', 'reference', 'edit')),
+  add column if not exists source_asset_id uuid references public.media_assets(id) on delete set null;
+
 create index if not exists media_assets_project_created_idx
   on public.media_assets (project_id, created_at desc);
 
 create index if not exists media_assets_turn_key_idx
   on public.media_assets (turn_key)
   where turn_key is not null;
+
+create index if not exists media_assets_source_asset_idx
+  on public.media_assets (source_asset_id)
+  where source_asset_id is not null;
 
 -- ============================================================================
 -- 4. User Credits & Razorpay Credit Transactions
@@ -205,6 +251,7 @@ create unique index if not exists credit_transactions_razorpay_payment_idx
 -- ============================================================================
 alter table public.chats enable row level security;
 alter table public.chat_turns enable row level security;
+alter table public.agent_skills enable row level security;
 alter table public.agent_templates enable row level security;
 alter table public.agent_workflow_runs enable row level security;
 alter table public.agent_workflow_steps enable row level security;
@@ -240,6 +287,28 @@ create policy "Manage own chat_turns"
       where c.id = chat_id and c.user_id = auth.uid()
     )
   );
+
+drop policy if exists "Read system and own skills" on public.agent_skills;
+create policy "Read system and own skills"
+  on public.agent_skills
+  for select
+  to authenticated
+  using (is_active = true and (is_system = true or auth.uid() = created_by));
+
+drop policy if exists "Anon read system skills" on public.agent_skills;
+create policy "Anon read system skills"
+  on public.agent_skills
+  for select
+  to anon
+  using (is_active = true and is_system = true);
+
+drop policy if exists "Manage own custom skills" on public.agent_skills;
+create policy "Manage own custom skills"
+  on public.agent_skills
+  for all
+  to authenticated
+  using (auth.uid() = created_by and is_system = false)
+  with check (auth.uid() = created_by and is_system = false);
 
 drop policy if exists "Read system and own templates" on public.agent_templates;
 create policy "Read system and own templates"
@@ -598,3 +667,303 @@ on conflict (slug) do update set
   preset_config = excluded.preset_config,
   is_system = excluded.is_system,
   sort_order = excluded.sort_order;
+
+-- ============================================================================
+-- 6b. Seed Data — 6 Curated Video Templates
+-- ============================================================================
+insert into public.agent_templates (
+  slug,
+  title,
+  category,
+  media_type,
+  description,
+  preview_url,
+  tags,
+  badge,
+  gradient,
+  icon,
+  prompt_template,
+  variables,
+  preset_config,
+  is_system,
+  sort_order
+)
+values
+  (
+    'tpl-video-product-ad',
+    'Hero Product Ad Commercial',
+    'Video Ad',
+    'video',
+    'High-impact vertical product commercial with a dramatic macro reveal, dynamic motion sweep, and studio rim lighting.',
+    '/skills/skill-video-ad.jpg',
+    array['9:16', 'Video Ad', 'Commercial'],
+    'Video Ad',
+    'from-indigo-950/90 via-slate-900 to-slate-950',
+    'megaphone',
+    'Create a dynamic commercial video ad for {{product_name}}, opening on a sharp macro hook and pulling back into smooth orbital motion highlighting {{key_benefit}}, lit by {{lighting_mood}} in vertical 9:16 framing.',
+    '[{"key":"product_name","label":"Product / @Handle","placeholder":"e.g. matte black ANC headphones","defaultValue":"matte black flagship wireless headphones","required":true},{"key":"key_benefit","label":"Key Hook / Feature","placeholder":"e.g. acoustic precision & water resistance","defaultValue":"sleek metallic finish and floating water droplets","required":true},{"key":"lighting_mood","label":"Lighting Style","placeholder":"indigo rim light in dark studio","defaultValue":"crisp indigo studio rim light","required":false}]'::jsonb,
+    '{"aspectRatio":"9:16","style":"video-ad","modelPreference":"minimax/h3-max-turbo/text-to-video"}'::jsonb,
+    true,
+    130
+  ),
+  (
+    'tpl-video-ugc-testimonial',
+    'Authentic UGC Creator Reel',
+    'UGC Videos',
+    'video',
+    'Candid creator-style handheld video showing genuine reactions and natural morning window lighting.',
+    '/skills/skill-ugc-creator.jpg',
+    array['9:16', 'UGC', 'Handheld'],
+    'UGC Video',
+    'from-amber-950/80 via-slate-900 to-slate-950',
+    'camera',
+    'Authentic handheld UGC video clip of {{creator_persona}} enthusiastically showcasing {{product_or_topic}} inside {{home_setting}}, natural morning window light, gentle camera movement, candid lifestyle energy.',
+    '[{"key":"creator_persona","label":"Creator","placeholder":"e.g. a friendly morning routine creator","defaultValue":"a relaxed young creator smiling naturally","required":true},{"key":"product_or_topic","label":"Product / Story","placeholder":"e.g. iced ceremonial matcha mug","defaultValue":"a minimalist ceramic coffee cup","required":true},{"key":"home_setting","label":"Setting","placeholder":"e.g. sunlit minimalist apartment kitchen","defaultValue":"a cozy sunlit apartment living room","required":false}]'::jsonb,
+    '{"aspectRatio":"9:16","style":"ugc-handheld","modelPreference":"minimax/h3-max-turbo/text-to-video"}'::jsonb,
+    true,
+    140
+  ),
+  (
+    'tpl-video-cinematic-teaser',
+    'Cinematic Story Trailer Shot',
+    'Story Video',
+    'video',
+    'Widescreen 35mm filmic dolly shot with moody atmospheric rain, tungsten practical lights, and dramatic pacing.',
+    '/skills/skill-cinematic-story.jpg',
+    array['16:9', '35mm', 'Story'],
+    'Cinema Clip',
+    'from-sky-950/90 via-indigo-950 to-slate-950',
+    'film',
+    'Widescreen 35mm cinematic video shot of {{character_action}} set in {{cinematic_world}}, slow atmospheric dolly push-in, {{weather_lighting}}, rich anamorphic depth of field.',
+    '[{"key":"character_action","label":"Scene & Action","placeholder":"e.g. a lone traveler waiting as mist drifts past","defaultValue":"a lone filmmaker standing calmly on a misty platform","required":true},{"key":"cinematic_world","label":"Environment","placeholder":"e.g. rain-slicked twilight train station","defaultValue":"a rain-slicked twilight railway station","required":true},{"key":"weather_lighting","label":"Atmosphere","placeholder":"warm tungsten lamps and cool blue mist","defaultValue":"warm tungsten lamp glow against blue hour rain","required":false}]'::jsonb,
+    '{"aspectRatio":"16:9","style":"cinematic-story","modelPreference":"fal-ai/kling-video/v3/pro/text-to-video"}'::jsonb,
+    true,
+    150
+  ),
+  (
+    'tpl-video-360-turntable',
+    '360° Luxury Studio Spin',
+    'Product Motion',
+    'video',
+    'Smooth 360-degree commercial product orbit highlighting metallic textures, glass reflections, and luxury poise.',
+    '/skills/skill-ecommerce-hero.jpg',
+    array['1:1', '360 Orbit', 'Studio'],
+    'Studio Spin',
+    'from-slate-900 via-indigo-950/70 to-slate-950',
+    'shopping',
+    'Silky smooth 360-degree commercial studio orbit video around {{product_subject}} resting on {{pedestal_surface}}, gliding softbox highlights revealing tactile material detail and subtle atmospheric mist.',
+    '[{"key":"product_subject","label":"Product / @Handle","placeholder":"e.g. smoked-glass botanical perfume bottle","defaultValue":"frosted smoked-glass perfume bottle with brushed brass cap","required":true},{"key":"pedestal_surface","label":"Surface","placeholder":"wet dark basalt stone pedestal","defaultValue":"wet dark travertine stone pedestal","required":false}]'::jsonb,
+    '{"aspectRatio":"1:1","style":"product-turntable","modelPreference":"minimax/h3-max/text-to-video"}'::jsonb,
+    true,
+    160
+  ),
+  (
+    'tpl-video-logo-motion',
+    '3D Logo & Prism Motion Reveal',
+    'Logo Reveal',
+    'video',
+    'Sleek kinetic 3D studio opener with refracting glass geometry, volumetric light sweeps, and crisp brand reveal.',
+    '/skills/skill-explainer-visual.jpg',
+    array['16:9', 'Motion', '3D Reveal'],
+    'Logo Motion',
+    'from-indigo-950 via-slate-900 to-slate-950',
+    'sparkles',
+    'Sleek 3D motion graphics reveal video featuring {{brand_or_emblem}} emerging through {{material_fx}}, volumetric light beams sweeping smoothly across a {{stage_backdrop}} studio stage.',
+    '[{"key":"brand_or_emblem","label":"Logo / Subject","placeholder":"e.g. minimalist geometric prism brand mark","defaultValue":"a minimalist translucent glass geometric emblem","required":true},{"key":"material_fx","label":"Motion FX","placeholder":"refracting indigo light beams and mist","defaultValue":"refracting indigo glass prisms and soft light sweeps","required":false},{"key":"stage_backdrop","label":"Backdrop","placeholder":"matte obsidian studio","defaultValue":"matte dark slate studio","required":false}]'::jsonb,
+    '{"aspectRatio":"16:9","style":"logo-motion","modelPreference":"minimax/h3-max-turbo/text-to-video"}'::jsonb,
+    true,
+    170
+  ),
+  (
+    'tpl-video-social-reel',
+    'Dynamic Social Loop Reel',
+    'Social Content',
+    'video',
+    'Scroll-stopping vertical motion shot with crisp subject separation, fluid camera tracking, and high energy.',
+    '/templates/tpl-video-social-reel.jpg',
+    array['9:16', 'Reels', 'High Motion'],
+    'Social Reel',
+    'from-indigo-950/90 via-slate-900 to-slate-950',
+    'wand',
+    'High-energy vertical 9:16 social reel video of {{motion_subject}} in {{action_setting}}, fluid tracking camera movement with dramatic {{accent_light}} rim highlights and crisp silhouette separation.',
+    '[{"key":"motion_subject","label":"Subject","placeholder":"e.g. a contemporary dancer in a flowing coat","defaultValue":"a modern dancer in a flowing charcoal coat","required":true},{"key":"action_setting","label":"Action / Setting","placeholder":"e.g. leaping cleanly against twilight clouds","defaultValue":"leaping gracefully against a deep indigo twilight sky","required":true},{"key":"accent_light","label":"Lighting","placeholder":"crisp golden and indigo rim light","defaultValue":"crisp studio rim light","required":false}]'::jsonb,
+    '{"aspectRatio":"9:16","style":"social-reel","modelPreference":"fal-ai/kling-video/v2.5-turbo/pro/text-to-video"}'::jsonb,
+    true,
+    180
+  )
+on conflict (slug) do update set
+  title = excluded.title,
+  category = excluded.category,
+  media_type = excluded.media_type,
+  description = excluded.description,
+  preview_url = excluded.preview_url,
+  tags = excluded.tags,
+  badge = excluded.badge,
+  gradient = excluded.gradient,
+  icon = excluded.icon,
+  prompt_template = excluded.prompt_template,
+  variables = excluded.variables,
+  preset_config = excluded.preset_config,
+  is_system = excluded.is_system,
+  sort_order = excluded.sort_order;
+
+-- ============================================================================
+-- 7. Seed Data — 8 System Skills (Selectable Rule Sets)
+-- ============================================================================
+insert into public.agent_skills (
+  slug,
+  name,
+  category,
+  description,
+  preview_url,
+  icon,
+  system_instruction,
+  rules,
+  workflow_steps,
+  default_config,
+  is_system,
+  is_active,
+  sort_order
+)
+values
+  (
+    'skill-video-ad',
+    'Performance Video Ad',
+    'Video Ad',
+    'Enforces a hook -> benefit -> hero product -> CTA structure optimized for paid social conversion.',
+    '/skills/skill-video-ad.jpg',
+    'megaphone',
+    'Act as a performance ad creative director. Lead with an immediate visual hook in the first 2 seconds, keep product packaging or key subject sharp and unobstructed, build crisp motion contrast, and maintain commercial lighting discipline.',
+    '["Open with an unmistakable 2-second visual hook before revealing full details.", "Keep the hero product unobstructed in the center safe zone with crisp specular highlights.", "Use clean commercial studio lighting and avoid cluttered backgrounds.", "Prefer bold visual contrast tailored to vertical 9:16 or 4:5 ad placements when unspecified."]'::jsonb,
+    '[{"key":"clarify","label":"Confirm Ad Brief","kind":"clarify"},{"key":"plan","label":"Hook & Shot Plan","kind":"plan"},{"key":"generate","label":"Produce Ad Media","kind":"generate"},{"key":"assemble","label":"Save Ad Asset","kind":"assemble"}]'::jsonb,
+    '{"aspectRatio":"9:16","pacing":"snappy","lightingStyle":"commercial-studio"}'::jsonb,
+    true,
+    true,
+    10
+  ),
+  (
+    'skill-cinematic-story',
+    'Cinematic Story Director',
+    'Story Video',
+    'Applies 35mm film grammar, motivated lighting, lens continuity, and cohesive atmosphere across frames.',
+    '/skills/skill-cinematic-story.jpg',
+    'film',
+    'Act as a cinema director of photography. Establish motivating practical light sources, expressive foreground-to-background depth, deliberate camera movement, and natural filmic color grading.',
+    '["Specify lens feel (35mm/50mm/85mm), depth of field, and camera blocking.", "Preserve wardrobe, props, and color palette continuity with any @mentioned assets.", "Use motivated atmospheric lighting (golden hour, tungsten practicals, rim separation) over flat illumination.", "Focus on emotional visual storytelling and natural human anatomy."]'::jsonb,
+    '[{"key":"clarify","label":"Lock Scene Brief","kind":"clarify"},{"key":"plan","label":"Cinematography Plan","kind":"plan"},{"key":"generate","label":"Render Scene","kind":"generate"},{"key":"assemble","label":"Save Scene Asset","kind":"assemble"}]'::jsonb,
+    '{"aspectRatio":"16:9","cameraStyle":"35mm-anamorphic","pacing":"measured"}'::jsonb,
+    true,
+    true,
+    20
+  ),
+  (
+    'skill-ugc-creator',
+    'Authentic UGC Creator',
+    'UGC Videos',
+    'Produces natural handheld framing, candid creator realism, window daylight, and relatable energy.',
+    '/skills/skill-ugc-creator.jpg',
+    'camera',
+    'Act as an authentic creator filming on a flagship smartphone. Prioritize natural daylight, believable textured skin, realistic home/cafe environments, and subtle handheld framing rather than glossy studio artificiality.',
+    '["Use natural window daylight or cozy practical indoor lighting — avoid hyper-glossy CGI skin.", "Keep framing candid (eye-level selfie/handheld feel) with realistic everyday props.", "Maintain genuine product scale in hands and natural, unforced posture."]'::jsonb,
+    '[{"key":"clarify","label":"Confirm Creator Angle","kind":"clarify"},{"key":"plan","label":"Candid Shot List","kind":"plan"},{"key":"generate","label":"Create UGC Media","kind":"generate"},{"key":"assemble","label":"Save Creator Asset","kind":"assemble"}]'::jsonb,
+    '{"aspectRatio":"9:16","cameraStyle":"handheld-natural","lightingStyle":"daylight"}'::jsonb,
+    true,
+    true,
+    30
+  ),
+  (
+    'skill-ecommerce-hero',
+    'Luxury E-Commerce Studio',
+    'Product & E-Commerce',
+    'Guarantees clean label fidelity, tactile materials, reflection control, and marketplace-ready negative space.',
+    '/skills/skill-ecommerce-hero.jpg',
+    'shopping',
+    'Act as a senior commercial still-life photographer. Guarantee crisp material fidelity (glass, brushed aluminum, matte packaging), grounded contact shadows, clean reflections, and generous composition negative space for copy.',
+    '["Keep brand logos, typography, and packaging silhouette undistorted and sharp.", "Ground the product with realistic contact shadows and physically accurate reflections.", "Stage tactile surface textures (travertine, slate, linen, water droplets) with uncluttered negative space."]'::jsonb,
+    '[{"key":"clarify","label":"Confirm Product Spec","kind":"clarify"},{"key":"plan","label":"Lighting & Prop Setup","kind":"plan"},{"key":"generate","label":"Shoot Product Hero","kind":"generate"},{"key":"assemble","label":"Save Product Asset","kind":"assemble"}]'::jsonb,
+    '{"aspectRatio":"1:1","lightingStyle":"softbox-commercial"}'::jsonb,
+    true,
+    true,
+    40
+  ),
+  (
+    'skill-brand-design',
+    'Brand & Typography Designer',
+    'Brand & Design',
+    'Applies strict graphic design hierarchy, exact spelled text rendering, grid alignment, and palette restraint.',
+    '/skills/skill-brand-design.jpg',
+    'palette',
+    'Act as a senior brand identity and Swiss graphic designer. Prioritize clean geometric grid alignment, high-contrast legibility, restrained 2–3 color palettes, and exact letterform rendering for any requested text.',
+    '["Render every quoted word/headline verbatim with crisp, high-contrast typography.", "Use balanced grid hierarchy and purposeful negative space — avoid visual clutter.", "Restrict colors to a cohesive 2–3 tone palette with crisp edges and flat/clean finishes where appropriate."]'::jsonb,
+    '[{"key":"clarify","label":"Lock Copy & Palette","kind":"clarify"},{"key":"plan","label":"Layout & Hierarchy","kind":"plan"},{"key":"generate","label":"Design Artwork","kind":"generate"},{"key":"assemble","label":"Save Design Asset","kind":"assemble"}]'::jsonb,
+    '{"aspectRatio":"1:1","cameraStyle":"flat-graphic"}'::jsonb,
+    true,
+    true,
+    50
+  ),
+  (
+    'skill-consistency-director',
+    'Continuity & Subject Lock',
+    'Continuity & Restyle',
+    'Strictly locks identity, facial structure, outfit, or product geometry across edits, restyles, and scene changes.',
+    '/skills/skill-consistency-director.jpg',
+    'wand',
+    'Act as a visual continuity supervisor. When editing attached uploads or @mentioned project assets, preserve core identity traits, facial geometry, product labels, and proportions while adapting only what the user asked to change.',
+    '["Preserve exact identity, proportions, and signature details of attached or @mentioned assets.", "Match relit environment color temperature and edge highlights onto the kept subject.", "Apply edits selectively — never alter unaltered clothes, faces, or branding unexpectedly."]'::jsonb,
+    '[{"key":"clarify","label":"Lock Reference Traits","kind":"clarify"},{"key":"plan","label":"Continuity Mapping","kind":"plan"},{"key":"generate","label":"Render Consistent Edit","kind":"generate"},{"key":"assemble","label":"Save Continuity Asset","kind":"assemble"}]'::jsonb,
+    '{"lightingStyle":"matched-environment"}'::jsonb,
+    true,
+    true,
+    60
+  ),
+  (
+    'skill-explainer-visual',
+    'Visual Explainer & Diagram',
+    'Explainer',
+    'Turns complex ideas into clean, step-clear visual metaphors, cutaways, or instructional scenes.',
+    '/skills/skill-explainer-visual.jpg',
+    'sparkles',
+    'Act as an editorial visual explainer artist. Translate technical or abstract prompts into clean, readable visual metaphors or isometric/cutaway scenes with clear focal separation and zero visual noise.',
+    '["Organize the composition around one unmistakable central metaphor or cutaway flow.", "Keep backgrounds clean and low-noise so the explanatory subject reads instantly at thumbnail size.", "Use cohesive lighting and consistent material finishes across every visual element."]'::jsonb,
+    '[{"key":"clarify","label":"Clarify Concept","kind":"clarify"},{"key":"plan","label":"Visual Metaphor Plan","kind":"plan"},{"key":"generate","label":"Generate Visual","kind":"generate"},{"key":"assemble","label":"Save Explainer Asset","kind":"assemble"}]'::jsonb,
+    '{"aspectRatio":"16:9","lightingStyle":"soft-clean-studio"}'::jsonb,
+    true,
+    true,
+    70
+  ),
+  (
+    'skill-social-hook',
+    'Social Scroll-Stopper',
+    'Social Content',
+    'Optimizes framing, color punch, and silhouette clarity for mobile feeds (Reels, Shorts, IG, X).',
+    '/skills/skill-social-hook.jpg',
+    'sparkles',
+    'Act as a social media art director. Compose subjects with strong silhouette separation and crisp mid-tone punch so every frame reads unmistakably on a small phone screen.',
+    '["Compose for fast mobile legibility with one dominant subject filling at least 40% of the frame.", "Leave clean headroom/bottom margin away from UI overlay areas in vertical compositions.", "Use rich silhouette separation between subject and backdrop."]'::jsonb,
+    '[{"key":"clarify","label":"Confirm Feed Goal","kind":"clarify"},{"key":"plan","label":"Mobile Framing Plan","kind":"plan"},{"key":"generate","label":"Create Social Media","kind":"generate"},{"key":"assemble","label":"Save Social Asset","kind":"assemble"}]'::jsonb,
+    '{"aspectRatio":"3:4","pacing":"energetic"}'::jsonb,
+    true,
+    true,
+    80
+  )
+on conflict (slug) do update set
+  name = excluded.name,
+  category = excluded.category,
+  description = excluded.description,
+  preview_url = excluded.preview_url,
+  icon = excluded.icon,
+  system_instruction = excluded.system_instruction,
+  rules = excluded.rules,
+  workflow_steps = excluded.workflow_steps,
+  default_config = excluded.default_config,
+  is_system = excluded.is_system,
+  is_active = excluded.is_active,
+  sort_order = excluded.sort_order;
+
+update public.agent_skills
+  set media_type = 'video'
+  where slug in ('skill-video-ad', 'skill-cinematic-story', 'skill-ugc-creator', 'skill-social-hook');
+
+update public.agent_skills
+  set media_type = 'image'
+  where slug in ('skill-ecommerce-hero', 'skill-brand-design', 'skill-consistency-director', 'skill-explainer-visual');

@@ -63,7 +63,9 @@ export function WorkflowStepTracker({
           <div className="flex items-center gap-2">
             <span className="h-2 w-2 rounded-full bg-[#4f46e5]" />
             <span className="text-xs font-semibold text-[var(--ink)]">
-              {run.templateTitle || "Image Generation Workflow"}
+              {run.skillName && run.templateTitle
+                ? `${run.skillName} · ${run.templateTitle}`
+                : run.skillName || run.templateTitle || "Creative Workflow"}
             </span>
           </div>
           <span
@@ -214,56 +216,83 @@ export function WorkflowStepTracker({
               ]}
             />
             <div className="mt-3 space-y-4">
-              {clarification.questions.map((q) => (
-                <FormControl key={q.key}>
-                  <Label required={q.required}>{q.label}</Label>
-                  {q.options && q.options.length > 0 && (
-                    <RadioGroup
-                      variant="card"
-                      value={clarifyAnswers[q.key] ?? ""}
-                      disabled={!interactive || busy}
-                      onValueChange={(val) =>
-                        setClarifyAnswers((prev) => ({ ...prev, [q.key]: val }))
-                      }
-                    >
-                      {q.options.map((opt) => (
-                        <RadioItem
-                          key={opt}
-                          value={opt}
-                          label={opt}
-                          description=""
-                          disabled={!interactive || busy}
-                        />
-                      ))}
-                    </RadioGroup>
-                  )}
-                  {q.type !== "select" && (
-                    <Input
-                      disabled={!interactive || busy}
-                      value={clarifyAnswers[q.key] ?? ""}
-                      maxLength={2000}
-                      placeholder={q.placeholder || "Enter details…"}
-                      onChange={(e) =>
-                        setClarifyAnswers((prev) => ({
-                          ...prev,
-                          [q.key]: e.target.value,
-                        }))
-                      }
-                    />
-                  )}
-                </FormControl>
-              ))}
+              {clarification.quickReplies && clarification.quickReplies.length > 0 && clarification.questions.length === 1 && (
+                <div className="space-y-2">
+                  <Label>{clarification.questions[0].label}</Label>
+                  <Buttons variant="horizontal">
+                    {clarification.quickReplies.map((choice, idx) => (
+                      <Button
+                        key={choice}
+                        variant={idx === 0 ? "primary" : "secondary"}
+                        size="small"
+                        disabled={!interactive || busy}
+                        onClick={() =>
+                          onSubmitClarification({
+                            [clarification.questions[0].key]: choice,
+                          })
+                        }
+                      >
+                        {choice}
+                      </Button>
+                    ))}
+                  </Buttons>
+                </div>
+              )}
 
-              <Buttons variant="horizontal">
-                <Button
-                  variant="primary"
-                  size="small"
-                  disabled={!interactive || busy}
-                  onClick={() => onSubmitClarification(clarifyAnswers)}
-                >
-                  Continue Workflow
-                </Button>
-              </Buttons>
+              {!(clarification.quickReplies && clarification.quickReplies.length > 0 && clarification.questions.length === 1) && (
+                <>
+                  {clarification.questions.map((q) => (
+                    <FormControl key={q.key}>
+                      <Label required={q.required}>{q.label}</Label>
+                      {q.options && q.options.length > 0 && (
+                        <RadioGroup
+                          variant="card"
+                          value={clarifyAnswers[q.key] ?? ""}
+                          disabled={!interactive || busy}
+                          onValueChange={(val) =>
+                            setClarifyAnswers((prev) => ({ ...prev, [q.key]: val }))
+                          }
+                        >
+                          {q.options.map((opt) => (
+                            <RadioItem
+                              key={opt}
+                              value={opt}
+                              label={opt}
+                              description=""
+                              disabled={!interactive || busy}
+                            />
+                          ))}
+                        </RadioGroup>
+                      )}
+                      {q.type !== "select" && (
+                        <Input
+                          disabled={!interactive || busy}
+                          value={clarifyAnswers[q.key] ?? ""}
+                          maxLength={2000}
+                          placeholder={q.placeholder || "Enter details…"}
+                          onChange={(e) =>
+                            setClarifyAnswers((prev) => ({
+                              ...prev,
+                              [q.key]: e.target.value,
+                            }))
+                          }
+                        />
+                      )}
+                    </FormControl>
+                  ))}
+
+                  <Buttons variant="horizontal">
+                    <Button
+                      variant="primary"
+                      size="small"
+                      disabled={!interactive || busy}
+                      onClick={() => onSubmitClarification(clarifyAnswers)}
+                    >
+                      Continue Workflow
+                    </Button>
+                  </Buttons>
+                </>
+              )}
             </div>
           </Card>
         </OpenUIScope>

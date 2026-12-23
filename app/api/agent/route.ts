@@ -1,6 +1,7 @@
 import type { AgentAnswer, AgentResponseView } from "@fal-ai/client";
 import { fal, toSnapshot, type Snapshot } from "@/lib/fal";
 import { getSessionFromCookies, getUserCreditsBalance } from "@/lib/auth";
+import { DEFAULT_VIDEO_MODEL } from "@/lib/models";
 import {
   findTemplateByIdOrSlug,
   loadWorkflowRunByStepOrId,
@@ -163,6 +164,8 @@ export async function POST(req: Request) {
               sourceStepId: null,
               artifacts: lastSnap.artifacts,
               promptText: lastSnap.text || "Generated media",
+              mode: "generate",
+              sourceAssetId: null,
             });
             lastSnap = { ...lastSnap, artifacts: reg.persistedArtifacts };
             send({ type: "snapshot", snapshot: lastSnap });
@@ -200,9 +203,10 @@ export async function POST(req: Request) {
 
   // Enforce credit check before calling generation model
   const template = body.templateId ? await findTemplateByIdOrSlug(body.templateId) : null;
+  const isVideoTemplate = template?.mediaType === "video";
   const estimate = estimateGenerationCredits({
-    imageModel: template?.presetConfig?.modelPreference ?? body.model,
-    videoModel: body.videoModel,
+    imageModel: isVideoTemplate ? undefined : (template?.presetConfig?.modelPreference ?? body.model),
+    videoModel: body.videoModel ?? (isVideoTemplate ? (template?.presetConfig?.modelPreference ?? DEFAULT_VIDEO_MODEL) : undefined),
     prompt: body.message ?? body.prompt,
   });
   const availableCredits = await getUserCreditsBalance(session.id, session.email);

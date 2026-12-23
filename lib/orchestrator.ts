@@ -1,28 +1,38 @@
 import type { AgentInputContent, AgentResponseView } from "@fal-ai/client";
-import { fal, toSnapshot, type Snapshot } from "@/lib/fal";
+import { fal, toSnapshot, type Snapshot, type SnapshotArtifactFile } from "@/lib/fal";
 import { deductUserCredits } from "@/lib/auth";
 import { computeActualGenerationCredits, type GeneratedMediaSpec } from "@/lib/pricing";
 import {
   DEFAULT_MODEL,
+  DEFAULT_VIDEO_MODEL,
   IMAGE_MODELS,
   VIDEO_MODELS,
+  describeModelLabel,
   editModelFor,
   imageToVideoModelFor,
+  modelSupportsEdit,
 } from "@/lib/models";
 import {
   createProjectAsset,
   createWorkflowRunWithSteps,
+  findSkillByIdOrSlug,
   findTemplateByIdOrSlug,
   listProjectAssets,
   loadWorkflowRunByStepOrId,
   updateWorkflowRunStatus,
   updateWorkflowStepState,
 } from "@/lib/db-workflows";
-import { persistRemoteMediaUrlToDb } from "@/lib/media-storage";
+import {
+  persistRemoteMediaUrlToDb,
+  resolveAndValidateSourceMediaAsset,
+  type MediaMode,
+} from "@/lib/media-storage";
+import type { AttachmentRole } from "@/lib/catalog";
 import {
   extractMentionHandles,
   interpolateTemplate,
   sanitizeAssetHandle,
+  type AgentSkill,
   type AgentTemplate,
   type ProjectAsset,
   type ProjectAssetType,
@@ -36,6 +46,7 @@ export type AttachmentPayload = {
   falUrl?: string;
   mediaId?: string;
   kind: "image" | "video" | "url";
+  role?: AttachmentRole;
   name?: string;
   mime?: string;
 };
@@ -47,6 +58,7 @@ export type OrchestrateRequest = {
   message?: string;
   prompt?: string;
   conversationId?: string;
+  skillId?: string | null;
   templateId?: string | null;
   templateVariables?: Record<string, string>;
   mentionedAssetIds?: string[];
@@ -61,8 +73,19 @@ export type OrchestrateRequest = {
   userEmail?: string;
 };
 
-function defaultStepDefs(template: AgentTemplate | null): WorkflowStepDef[] {
+function defaultStepDefs(template: AgentTemplate | null, skill?: AgentSkill | null): WorkflowStepDef[] {
+  if (skill && Array.isArray(skill.workflowSteps) && skill.workflowSteps.length > 0) {
+    return skill.workflowSteps;
+  }
   if (template) {
+    if (template.mediaType === "video") {
+      return [
+        { key: "clarify", label: "Confirm Inputs", kind: "clarify" },
+        { key: "plan", label: "Motion Direction", kind: "plan" },
+        { key: "generate", label: "Generate Video", kind: "generate" },
+        { key: "assemble", label: "Save Clip", kind: "assemble" },
+      ];
+    }
     return [
       { key: "clarify", label: "Confirm Inputs", kind: "clarify" },
       { key: "plan", label: "Image Direction", kind: "plan" },
@@ -92,7 +115,10 @@ function buildAssetsContextBlock(assets: ProjectAsset[]): string {
 
 function buildDirectorPrompt(params: {
   userMessage: string;
+  skill?: AgentSkill | null;
   template: AgentTemplate | null;
+  mode?: MediaMode;
+  attachmentKind?: "image" | "video" | "url";
   clarificationAnswers?: Record<string, string>;
   mentionedAssets: ProjectAsset[];
   model: string;
@@ -105,14 +131,49 @@ function buildDirectorPrompt(params: {
 }): string {
   const sections: string[] = [];
 
+  if (params.skill) {
+    sections.push(`[ACTIVE SKILL RULESET: ${params.skill.name} (${params.skill.category})]`);
+    sections.push(`System Direction: ${params.skill.systemInstruction}`);
+    if (params.skill.rules.length > 0) {
+      sections.push(
+        `[MANDATORY SKILL RULES — FOLLOW STRICTLY]\n${params.skill.rules.map((r, idx) => `${idx + 1}. ${r}`).join("\n")}`,
+      );
+    }
+    const cfgEntries = Object.entries(params.skill.defaultConfig ?? {}).filter(
+      ([, v]) => typeof v === "string" && v.trim().length > 0,
+    );
+    if (cfgEntries.length > 0) {
+      sections.push(
+        `Skill creative defaults (unless overridden by user): ${cfgEntries.map(([k, v]) => `${k}=${String(v)}`).join(", ")}`,
+      );
+    }
+  }
+
   if (params.template) {
-    sections.push(`[IMAGE TEMPLATE: ${params.template.title} (${params.template.category})]`);
-    sections.push("Generate a crisp, high-craft still image (not a video) matching this template's composition, aesthetic, and aspect ratio.");
+    const isVideoTpl = params.template.mediaType === "video";
+    sections.push(
+      `[${isVideoTpl ? "VIDEO TEMPLATE" : "IMAGE TEMPLATE"}: ${params.template.title} (${params.template.category})]`,
+    );
+    sections.push(
+      isVideoTpl
+        ? "Generate a crisp, cinematic VIDEO (not a static image) matching this template's camera movement, motion pacing, aesthetic, and aspect ratio."
+        : "Generate a crisp, high-craft still image (not a video) matching this template's composition, aesthetic, and aspect ratio.",
+    );
     const p = params.template.presetConfig;
     const pHints: string[] = [];
     if (p.aspectRatio) pHints.push(`aspect_ratio=${p.aspectRatio}`);
     if (p.style) pHints.push(`style=${p.style}`);
     if (pHints.length > 0) sections.push(`Template config: ${pHints.join(", ")}`);
+  }
+
+  if (params.mode === "edit") {
+    sections.push(
+      `[EDIT MODE]\nDirectly edit the attached ${params.attachmentKind || "image"} according to the user's instructions while preserving unaltered subject identity, framing, and details.`,
+    );
+  } else if (params.mode === "reference" && params.attachmentKind) {
+    sections.push(
+      `[REFERENCE MODE]\nUse the attached ${params.attachmentKind} as visual style, composition, or subject reference for a fresh generation.`,
+    );
   }
 
   if (params.clarificationAnswers && Object.keys(params.clarificationAnswers).length > 0) {
@@ -203,6 +264,9 @@ export async function registerGeneratedArtifactsAsAssets(params: {
   artifacts: Snapshot["artifacts"];
   promptText: string;
   templateSlug?: string | null;
+  mode?: MediaMode;
+  sourceAssetId?: string | null;
+  sourceUrl?: string | null;
   titleHint?: string;
 }): Promise<{
   assets: ProjectAsset[];
@@ -212,10 +276,14 @@ export async function registerGeneratedArtifactsAsAssets(params: {
   const created: ProjectAsset[] = [];
   const persistedArtifacts: Snapshot["artifacts"] = [];
   const mediaSpecs: GeneratedMediaSpec[] = [];
+  const persistedMode: MediaMode =
+    params.mode === "edit" || params.mode === "reference" ? params.mode : "generate";
+  const persistedSourceId = persistedMode === "edit" ? (params.sourceAssetId ?? null) : null;
+  const persistedSourceUrl = persistedMode === "edit" && persistedSourceId ? (params.sourceUrl ?? null) : null;
   let seq = 1;
 
   for (const art of params.artifacts) {
-    const nextFiles: Array<{ url: string; mime: string }> = [];
+    const nextFiles: SnapshotArtifactFile[] = [];
     for (const file of art.files ?? []) {
       const kind = art.mediaType ?? file.mime?.split("/")[0] ?? "image";
       const assetType: ProjectAssetType =
@@ -242,6 +310,8 @@ export async function registerGeneratedArtifactsAsAssets(params: {
         userId: params.userId,
         turnKey: params.turnKey ?? null,
         source: "generated",
+        mode: persistedMode,
+        sourceAssetId: persistedSourceId,
         mediaType,
         mimeType: file.mime || (mediaType === "video" ? "video/mp4" : "image/png"),
         fileName: `${basePrefix}${seq}`,
@@ -255,7 +325,15 @@ export async function registerGeneratedArtifactsAsAssets(params: {
       });
 
       const resolvedUrl = stored.dbUrl || file.url;
-      nextFiles.push({ url: resolvedUrl, mime: file.mime });
+      nextFiles.push({
+        url: resolvedUrl,
+        mime: file.mime,
+        mediaId: stored.id,
+        falUrl: file.url,
+        mode: stored.mode,
+        sourceAssetId: stored.sourceAssetId,
+        sourceUrl: persistedSourceUrl,
+      });
 
       const asset = await createProjectAsset({
         projectId: params.projectId,
@@ -271,6 +349,8 @@ export async function registerGeneratedArtifactsAsAssets(params: {
           mediaId: stored.id,
           falUrl: file.url,
           storedInDb: stored.storedInDb,
+          mode: stored.mode,
+          sourceAssetId: stored.sourceAssetId,
         },
         sourceStepId: params.sourceStepId,
         titleHint: params.titleHint,
@@ -437,6 +517,18 @@ export async function finalizeWorkflowStream(params: {
     }
 
     if (lastSnap.artifacts.length > 0) {
+      const runModeRaw = run.resolvedInputs?.mode;
+      const runMode: MediaMode =
+        runModeRaw === "edit" || runModeRaw === "reference" ? runModeRaw : "generate";
+      const runSourceAssetId =
+        runMode === "edit" && typeof run.resolvedInputs?.sourceAssetId === "string"
+          ? run.resolvedInputs.sourceAssetId
+          : null;
+      const runSourceUrl =
+        runMode === "edit" && typeof run.resolvedInputs?.sourceUrl === "string"
+          ? run.resolvedInputs.sourceUrl
+          : null;
+
       const reg = await registerGeneratedArtifactsAsAssets({
         projectId: params.projectId,
         userId: params.userId,
@@ -445,6 +537,9 @@ export async function finalizeWorkflowStream(params: {
         artifacts: lastSnap.artifacts,
         promptText: params.promptText,
         templateSlug: params.templateSlug,
+        mode: runMode,
+        sourceAssetId: runSourceAssetId,
+        sourceUrl: runSourceUrl,
         titleHint: params.promptText,
       });
       newAssets = reg.assets;
@@ -537,16 +632,28 @@ export async function runOrchestratedWorkflow(
     return;
   }
 
+  const skill = await findSkillByIdOrSlug(body.skillId);
   const template = await findTemplateByIdOrSlug(body.templateId);
 
+  const isVideoTemplate = template?.mediaType === "video";
+  const prefModel = template?.presetConfig?.modelPreference;
   const requestedImageModel =
-    template?.presetConfig?.modelPreference && IMAGE_MODELS.some((m) => m.id === template.presetConfig.modelPreference)
-      ? template.presetConfig.modelPreference
-      : body.model;
+    !isVideoTemplate && prefModel && IMAGE_MODELS.some((m) => m.id === prefModel)
+      ? prefModel
+      : !isVideoTemplate
+        ? body.model
+        : undefined;
+  const requestedVideoModel =
+    body.videoModel && VIDEO_MODELS.some((m) => m.id === body.videoModel)
+      ? body.videoModel
+      : isVideoTemplate
+        ? (prefModel && VIDEO_MODELS.some((m) => m.id === prefModel) ? prefModel : DEFAULT_VIDEO_MODEL)
+        : undefined;
+
   const validImageModel = IMAGE_MODELS.some((m) => m.id === requestedImageModel) ? requestedImageModel : undefined;
-  const validVideoModel = VIDEO_MODELS.some((m) => m.id === body.videoModel) ? body.videoModel : undefined;
-  const model = validImageModel ?? (!validVideoModel ? DEFAULT_MODEL : undefined);
-  const videoModel = validVideoModel && !validImageModel ? validVideoModel : undefined;
+  const validVideoModel = VIDEO_MODELS.some((m) => m.id === requestedVideoModel) ? requestedVideoModel : undefined;
+  const model = isVideoTemplate ? undefined : (validImageModel ?? (!validVideoModel ? DEFAULT_MODEL : undefined));
+  const videoModel = validVideoModel && !model ? validVideoModel : undefined;
 
   const preferredModels = videoModel
     ? {
@@ -627,10 +734,37 @@ export async function runOrchestratedWorkflow(
     (a) => mentionedSet.has(a.id) || handleTokens.includes(a.handle.toLowerCase()),
   );
 
+  // Determine attachment role; if media is attached without a role, ask via OpenUI before running
+  const rawRoleAnswer = String(body.clarificationAnswers?.attachment_role ?? "").trim().toLowerCase();
+  const clarifiedRole: AttachmentRole | undefined =
+    rawRoleAnswer === "edit" || rawRoleAnswer === "edit this"
+      ? "edit"
+      : rawRoleAnswer === "reference" || rawRoleAnswer === "use as reference"
+        ? "reference"
+        : undefined;
+  const resolvedAttachmentRole: AttachmentRole | undefined =
+    attachment && (attachment.kind === "image" || attachment.kind === "video")
+      ? (attachment.role ?? clarifiedRole)
+      : undefined;
+
+  // Derive mode strictly server-side: 'edit' if asset has role 'edit', 'reference' if any other attachment, else 'generate'
+  const derivedMode: MediaMode =
+    resolvedAttachmentRole === "edit"
+      ? "edit"
+      : attachment || mentionedAssets.length > 0
+        ? "reference"
+        : "generate";
+
   // 4. Create or resume Workflow Run
-  const stepDefs = defaultStepDefs(template);
+  const stepDefs = defaultStepDefs(template, skill);
   const resolvedInputs: Record<string, unknown> = {
     message: hydratedMessage,
+    mode: derivedMode,
+    sourceAssetId: null,
+    sourceUrl: null,
+    skillId: skill?.id ?? null,
+    skillSlug: skill?.slug ?? null,
+    skillName: skill?.name ?? null,
     templateVariables: body.templateVariables ?? {},
     clarificationAnswers: body.clarificationAnswers ?? {},
     mentionedHandles: mentionedAssets.map((a) => a.handle),
@@ -639,6 +773,7 @@ export async function runOrchestratedWorkflow(
       body.clarificationAnswers?.aspect_ratio ??
       body.templateVariables?.aspect_ratio ??
       template?.presetConfig?.aspectRatio ??
+      skill?.defaultConfig?.aspectRatio ??
       null,
   };
 
@@ -651,6 +786,7 @@ export async function runOrchestratedWorkflow(
         projectId,
         userId: body.userId,
         turnKey,
+        skill,
         template,
         status: "running",
         resolvedInputs,
@@ -661,11 +797,80 @@ export async function runOrchestratedWorkflow(
       projectId,
       userId: body.userId,
       turnKey,
+      skill,
       template,
       status: "running",
       resolvedInputs,
       stepDefs,
     });
+  }
+
+  // Clarification Gate: if an image/video is attached without a role, ask via OpenUI choice chips
+  if (attachment && (attachment.kind === "image" || attachment.kind === "video") && !resolvedAttachmentRole) {
+    run = await updateWorkflowRunStatus(run, { status: "clarifying", currentStepIndex: 0, resolvedInputs });
+    const clarifyStep = run.steps.find((s) => s.stepKey === "clarify") ?? run.steps[0];
+    if (clarifyStep) {
+      await updateWorkflowStepState(run, clarifyStep.id, {
+        status: "needs_revision",
+        inputPayload: resolvedInputs,
+        outputPayload: { summary: "Waiting for attachment role selection (Edit vs Reference)" },
+      });
+    }
+    send({ type: "workflow_run", run });
+    send({
+      type: "clarification_needed",
+      runId: run.id,
+      step: clarifyStep,
+      clarification: {
+        runId: run.id,
+        title: "How should I use your attachment?",
+        prompt: `Choose whether to directly edit this ${attachment.kind} or use it as visual reference.`,
+        questions: [
+          {
+            key: "attachment_role",
+            label: `Use attached ${attachment.kind} as`,
+            type: "select",
+            required: true,
+            options: ["Edit this", "Use as reference"],
+          },
+        ],
+        quickReplies: ["Edit this", "Use as reference"],
+      },
+    });
+    return;
+  }
+
+  // Strict server-side validation for edit mode (model support, ownership, matching media type)
+  let verifiedSourceAssetId: string | null = null;
+  let verifiedSourceUrl: string | null = null;
+  if (derivedMode === "edit") {
+    const activeImageForCheck = videoModel ? undefined : (model ?? DEFAULT_MODEL);
+    if (!modelSupportsEdit(activeImageForCheck, videoModel)) {
+      const activeName = describeModelLabel(activeImageForCheck, videoModel);
+      const errMsg = `Selected model (${activeName}) does not support editing. Please select an edit-capable model (Nano Banana, Nano Banana 2, or Nano Banana Pro).`;
+      await updateWorkflowRunStatus(run, { status: "failed", resolvedInputs });
+      send({ type: "error", error: errMsg });
+      return;
+    }
+
+    const expectedMediaType: "image" | "video" = videoModel ? "video" : "image";
+    const sourceCheck = await resolveAndValidateSourceMediaAsset({
+      assetId: attachment?.mediaId,
+      url: attachment?.url,
+      falUrl: attachment?.falUrl,
+      userId: body.userId,
+      expectedMediaType,
+    });
+    if (!sourceCheck.ok) {
+      await updateWorkflowRunStatus(run, { status: "failed", resolvedInputs });
+      send({ type: "error", error: sourceCheck.error });
+      return;
+    }
+
+    verifiedSourceAssetId = sourceCheck.id;
+    verifiedSourceUrl = attachment?.url || sourceCheck.sourceUrl;
+    resolvedInputs.sourceAssetId = verifiedSourceAssetId;
+    resolvedInputs.sourceUrl = verifiedSourceUrl;
   }
 
   run = await updateWorkflowRunStatus(run, { status: "running", resolvedInputs });
@@ -674,15 +879,15 @@ export async function runOrchestratedWorkflow(
   // Step 0: Clarify / Confirm -> Completed
   const clarifyStep = run.steps.find((s) => s.stepKey === "clarify") ?? run.steps[0];
   if (clarifyStep) {
+    const summaryParts: string[] = [];
+    if (skill) summaryParts.push(`Skill "${skill.name}" rules active`);
+    if (template) summaryParts.push(`Template "${template.title}" locked`);
+    if (mentionedAssets.length) summaryParts.push(`Continuity: ${mentionedAssets.map((a) => `@${a.handle}`).join(", ")}`);
     const completedClarify = await updateWorkflowStepState(run, clarifyStep.id, {
       status: "completed",
       inputPayload: resolvedInputs,
       outputPayload: {
-        summary: mentionedAssets.length
-          ? `Brief confirmed with ${mentionedAssets.map((a) => `@${a.handle}`).join(", ")}`
-          : template
-            ? `Template "${template.title}" inputs locked`
-            : "Creative brief locked",
+        summary: summaryParts.join(" · ") || "Creative brief locked",
         text: hydratedMessage,
       },
     });
@@ -697,7 +902,11 @@ export async function runOrchestratedWorkflow(
     run = await updateWorkflowRunStatus(run, { currentStepIndex: planStep.stepIndex });
     const startedPlan = await updateWorkflowStepState(run, planStep.id, {
       status: "running",
-      inputPayload: { message: hydratedMessage, template: template?.slug ?? null },
+      inputPayload: {
+        message: hydratedMessage,
+        skill: skill?.slug ?? null,
+        template: template?.slug ?? null,
+      },
     });
     if (startedPlan) send({ type: "step_started", runId: run.id, step: startedPlan });
   }
@@ -708,7 +917,10 @@ export async function runOrchestratedWorkflow(
 
   const directorPrompt = buildDirectorPrompt({
     userMessage: hydratedMessage,
+    skill,
     template,
+    mode: derivedMode,
+    attachmentKind: attachment?.kind,
     clarificationAnswers: body.clarificationAnswers,
     mentionedAssets,
     model: model ?? DEFAULT_MODEL,
@@ -797,6 +1009,9 @@ async function executePartialRevision(params: {
   }
 
   const targetStep = run.steps[targetIndex];
+  const skill = await findSkillByIdOrSlug(
+    run.skillId ?? (typeof run.resolvedInputs?.skillId === "string" ? run.resolvedInputs.skillId : null),
+  );
   const template = await findTemplateByIdOrSlug(run.templateId);
   const allAssets = await listProjectAssets(run.projectId);
 
@@ -840,6 +1055,7 @@ async function executePartialRevision(params: {
 
   const directorPrompt = buildDirectorPrompt({
     userMessage: revisionPrompt,
+    skill,
     template,
     mentionedAssets,
     model: params.model ?? DEFAULT_MODEL,
@@ -901,6 +1117,18 @@ async function executePartialRevision(params: {
 
   let newAssets: ProjectAsset[] = [];
   if (lastSnap.artifacts.length > 0) {
+    const revModeRaw = updatedRun.resolvedInputs?.mode;
+    const revMode: MediaMode =
+      revModeRaw === "edit" || revModeRaw === "reference" ? revModeRaw : "generate";
+    const revSourceAssetId =
+      revMode === "edit" && typeof updatedRun.resolvedInputs?.sourceAssetId === "string"
+        ? updatedRun.resolvedInputs.sourceAssetId
+        : null;
+    const revSourceUrl =
+      revMode === "edit" && typeof updatedRun.resolvedInputs?.sourceUrl === "string"
+        ? updatedRun.resolvedInputs.sourceUrl
+        : null;
+
     const reg = await registerGeneratedArtifactsAsAssets({
       projectId: updatedRun.projectId,
       userId: params.userId,
@@ -909,6 +1137,9 @@ async function executePartialRevision(params: {
       artifacts: lastSnap.artifacts,
       promptText: revisionPrompt,
       templateSlug: template?.slug,
+      mode: revMode,
+      sourceAssetId: revSourceAssetId,
+      sourceUrl: revSourceUrl,
     });
     newAssets = reg.assets;
     lastSnap = { ...lastSnap, artifacts: reg.persistedArtifacts };
