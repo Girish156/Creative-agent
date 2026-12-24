@@ -1,7 +1,7 @@
 "use client";
 
 import "@openuidev/react-ui/components.css";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { AgentAnswer, AgentInputRequest } from "@fal-ai/client";
 import {
   Button,
@@ -54,6 +54,7 @@ import { WorkflowStepTracker } from "@/app/components/WorkflowStepTracker";
 import { AuthModal } from "@/app/components/AuthModal";
 import { BeforeAfter } from "@/app/components/BeforeAfter";
 import { BuyCreditsModal, CreditGemIcon } from "@/app/components/BuyCreditsModal";
+import { StudioToastStack, type StudioToastItem } from "@/app/components/StudioToast";
 import { UserMediaModal } from "@/app/components/UserMediaModal";
 import {
   OpenUIAgentMessage,
@@ -246,10 +247,16 @@ export default function Home() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [buyCreditsOpen, setBuyCreditsOpen] = useState(false);
   const [userMediaModalOpen, setUserMediaModalOpen] = useState(false);
-  const [paymentNotice, setPaymentNotice] = useState<{
-    tone: "success" | "error" | "info";
-    text: string;
-  } | null>(null);
+  const [toasts, setToasts] = useState<StudioToastItem[]>([]);
+
+  function pushToast(toast: Omit<StudioToastItem, "id">) {
+    const id = crypto.randomUUID();
+    setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
+  }
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
   const [pendingCreate, setPendingCreate] = useState<{
     text: string;
     baseTurnsList: Turn[];
@@ -443,9 +450,15 @@ export default function Home() {
             if (typeof msg?.availableCredits === "number") {
               setAuthUser((prev) => (prev ? { ...prev, credits: msg.availableCredits! } : prev));
             }
-            setPaymentNotice({
+            pushToast({
               tone: "error",
-              text: msg?.error || "Not enough credits to generate. Please top up to continue.",
+              title: "Insufficient Credits",
+              message: msg?.error || "Not enough credits to generate. Please top up to continue.",
+              ...(typeof msg?.availableCredits === "number"
+                ? { balance: formatCredits(msg.availableCredits) }
+                : {}),
+              actionLabel: "Add Credits",
+              onAction: () => setBuyCreditsOpen(true),
             });
             setBuyCreditsOpen(true);
           }
@@ -466,9 +479,13 @@ export default function Home() {
 
             if (event.type === "credits_updated") {
               setAuthUser((prev) => (prev ? { ...prev, credits: event.credits } : prev));
-              setPaymentNotice({
-                tone: "info",
-                text: `Deducted ${formatCredits(event.deducted)} credits (${event.modelName}${event.breakdown ? ` · ${event.breakdown}` : ""}). Balance: ${formatCredits(event.credits)}`,
+              pushToast({
+                tone: "credit",
+                title: "Credits Used",
+                delta: `-${formatCredits(event.deducted)} credits`,
+                balance: formatCredits(event.credits),
+                meta: `${event.modelName}${event.breakdown ? ` · ${event.breakdown}` : ""}`,
+                message: "Generation cost settled from your balance.",
               });
               continue;
             }
@@ -634,9 +651,14 @@ export default function Home() {
         prompt: p || templateToUse?.promptTemplate,
       });
       if (activeUser.credits < estimate.requiredCredits) {
-        setPaymentNotice({
+        pushToast({
           tone: "error",
-          text: `Not enough credits for ${estimate.rate.name}: needs at least ${formatCredits(estimate.requiredCredits)} credits (${estimate.rate.rateLabel}), you have ${formatCredits(activeUser.credits)}.`,
+          title: "Insufficient Credits",
+          message: `Needs at least ${formatCredits(estimate.requiredCredits)} credits (${estimate.rate.rateLabel}).`,
+          balance: formatCredits(activeUser.credits),
+          meta: estimate.rate.name,
+          actionLabel: "Add Credits",
+          onAction: () => setBuyCreditsOpen(true),
         });
         setBuyCreditsOpen(true);
         return;
@@ -786,8 +808,18 @@ export default function Home() {
         setAssetsForProject(chatId, (prev) => [data.asset, ...prev]);
       }
       setUrlInputOpen(false);
+      pushToast({
+        tone: "info",
+        title: "Media Attached",
+        meta: data.kind === "video" ? "Video upload" : "Image upload",
+        message: `${file.name} is ready in the composer.`,
+      });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Upload failed.");
+      pushToast({
+        tone: "error",
+        title: "Upload Failed",
+        message: err instanceof Error ? err.message : "Upload failed.",
+      });
     } finally {
       setUploading(false);
       if (fileRef.current) fileRef.current.value = "";
@@ -806,8 +838,18 @@ export default function Home() {
       });
       setUrlDraft("");
       setUrlInputOpen(false);
+      pushToast({
+        tone: "info",
+        title: "Reference URL Attached",
+        meta: parsed.hostname,
+        message: "The link will be passed to the creative agent.",
+      });
     } catch {
-      alert("Please enter a valid URL (e.g. https://example.com/image.png).");
+      pushToast({
+        tone: "error",
+        title: "Invalid URL",
+        message: "Please enter a valid URL (e.g. https://example.com/image.png).",
+      });
     }
   }
 
@@ -895,7 +937,11 @@ export default function Home() {
       upsertRecent(chat);
       setStoredActiveChatId(chat.id);
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Could not open conversation.");
+      pushToast({
+        tone: "error",
+        title: "Could Not Open Session",
+        message: err instanceof Error ? err.message : "Could not open conversation.",
+      });
     } finally {
       setLoadingRemoteId(null);
     }
@@ -1859,7 +1905,7 @@ export default function Home() {
                     setAuthUser(null);
                     setBuyCreditsOpen(false);
                     setUserMediaModalOpen(false);
-                    setPaymentNotice(null);
+                    setToasts([]);
                     setAssetsDrawerOpen(false);
                     setSkillModalOpen(false);
                     setDetailSkill(null);
@@ -1913,27 +1959,7 @@ export default function Home() {
           </div>
         </header>
 
-        {paymentNotice && (
-          <div className="pointer-events-none fixed inset-x-0 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-50 flex justify-center px-4">
-            <div
-              className={`animate-toast-bounce pointer-events-auto flex w-full max-w-md items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs font-medium shadow-2xl backdrop-blur-xl ${paymentNotice.tone === "success"
-                ? "border-emerald-500/45 bg-[var(--surface-strong)] text-[var(--ink)]"
-                : paymentNotice.tone === "error"
-                  ? "border-rose-500/45 bg-[var(--surface-strong)] text-[var(--ink)]"
-                  : "border-[#4f46e5]/45 bg-[var(--surface-strong)] text-[var(--ink)]"
-                }`}
-            >
-              <span>{paymentNotice.text}</span>
-              <button
-                type="button"
-                onClick={() => setPaymentNotice(null)}
-                className="rounded-lg px-2 py-0.5 text-[11px] text-[var(--muted)] transition hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
-              >
-                ✕
-              </button>
-            </div>
-          </div>
-        )}
+        <StudioToastStack toasts={toasts} onDismiss={dismissToast} />
 
         <main ref={mainRef} className="studio-scroll flex-1 overflow-y-auto">
           {turns.length === 0 ? (
@@ -2544,9 +2570,13 @@ export default function Home() {
         onClose={() => setBuyCreditsOpen(false)}
         onPaymentVerified={(newBalance, added, packageName) => {
           setAuthUser((prev) => (prev ? { ...prev, credits: newBalance } : prev));
-          setPaymentNotice({
+          pushToast({
             tone: "success",
-            text: `Payment successful! +${added} credits added (${packageName || "Razorpay"}).`,
+            title: "Credits Added",
+            delta: `+${formatCredits(added)} credits`,
+            balance: formatCredits(newBalance),
+            meta: packageName ? `${packageName} · Razorpay` : "Razorpay Verified",
+            message: "Payment successful! Your credits are ready to use.",
           });
         }}
       />

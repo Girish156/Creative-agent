@@ -202,17 +202,30 @@ body {
 @keyframes toastBounceIn {
   0% {
     opacity: 0;
-    transform: translate3d(0, 28px, 0) scale(0.94);
+    filter: blur(6px);
+    transform: translate3d(0, 26px, 0) scale(0.93);
   }
 
   60% {
     opacity: 1;
-    transform: translate3d(0, -6px, 0) scale(1.015);
+    filter: blur(0px);
+    transform: translate3d(0, -4px, 0) scale(1.012);
   }
 
   100% {
     opacity: 1;
+    filter: blur(0px);
     transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes toastDrain {
+  from {
+    transform: scaleX(1);
+  }
+
+  to {
+    transform: scaleX(0);
   }
 }
 
@@ -363,6 +376,24 @@ body {
 
 .animate-toast-bounce {
   animation: toastBounceIn 0.46s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.studio-toast-card {
+  position: relative;
+  overflow: hidden;
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+}
+
+.studio-toast-progress {
+  transform-origin: left center;
+  animation-name: toastDrain;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+.studio-toast-card:hover .studio-toast-progress {
+  animation-play-state: paused;
 }
 
 .animate-pop-in {
@@ -814,7 +845,9 @@ body {
   .prism-orb-wrap,
   .prism-orb-ring,
   .prism-logo-mark,
-  .prism-hero-title {
+  .prism-hero-title,
+  .animate-toast-bounce,
+  .studio-toast-progress {
     animation: none !important;
   }
 }
