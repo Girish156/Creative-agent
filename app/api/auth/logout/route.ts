@@ -6,6 +6,7 @@ export async function POST() {
     {
       headers: {
         "Set-Cookie": clearSessionCookieHeader(),
+        "Cache-Control": "no-store",
       },
     },
   );

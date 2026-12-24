@@ -55,42 +55,93 @@ export function WorkflowStepTracker({
   const [revisionNote, setRevisionNote] = useState("");
   const [clarifyAnswers, setClarifyAnswers] = useState<Record<string, string>>({});
 
+  const totalSteps = Math.max(1, run.steps.length);
+  const completedCount = run.steps.filter((s) => s.status === "completed").length;
+  const progressPct =
+    run.status === "completed"
+      ? 100
+      : Math.max(
+          8,
+          Math.round(
+            ((completedCount + (run.steps.some((s) => s.status === "running") ? 0.5 : 0)) /
+              totalSteps) *
+              100,
+          ),
+        );
+
   return (
     <div className="space-y-3">
-      <div className="prism-glass overflow-hidden rounded-[22px]">
+      <div className="prism-glass animate-fade-up overflow-hidden rounded-[22px] shadow-[0_18px_40px_-24px_rgba(79,70,229,0.45)]">
+        {/* Step-by-step animated progress rail */}
+        <div className="h-1 w-full bg-[var(--surface-subtle)]">
+          <div
+            className={`h-full transition-all duration-500 ease-out ${
+              run.status === "failed"
+                ? "bg-rose-500"
+                : run.status === "completed"
+                  ? "bg-gradient-to-r from-[#4f46e5] via-indigo-400 to-emerald-400"
+                  : "bg-gradient-to-r from-[#4f46e5] via-[#6366f1] to-sky-400"
+            }`}
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+
         {/* Card Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-3.5 py-2.5">
           <div className="flex items-center gap-2">
-            <span className="h-2 w-2 rounded-full bg-[#4f46e5]" />
+            <span
+              className={`h-2 w-2 rounded-full ${
+                run.status === "completed"
+                  ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)]"
+                  : run.status === "running"
+                    ? "animate-ping bg-[#4f46e5]"
+                    : "bg-[#4f46e5]"
+              }`}
+            />
             <span className="text-xs font-semibold text-[var(--ink)]">
               {run.skillName && run.templateTitle
                 ? `${run.skillName} · ${run.templateTitle}`
-                : run.skillName || run.templateTitle || "Creative Workflow"}
+                : run.skillName || run.templateTitle || "Step-by-Step Workflow"}
             </span>
           </div>
-          <span
-            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${RUN_STATUS_STYLE[run.status] ?? "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)]"
-              }`}
-          >
-            {run.status === "running" ? "In Progress" : run.status}
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] font-medium text-[var(--muted)]">
+              {completedCount}/{totalSteps} steps
+            </span>
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${RUN_STATUS_STYLE[run.status] ?? "border-[var(--line)] bg-[var(--surface-subtle)] text-[var(--ink)]"
+                }`}
+            >
+              {run.status === "running" ? "In Progress" : run.status}
+            </span>
+          </div>
         </div>
 
         {/* Stepper Pills */}
-        <div className="grid grid-cols-2 gap-1.5 border-b border-[var(--line)] bg-[var(--surface-subtle)] p-2.5 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2 border-b border-[var(--line)] bg-[var(--surface-subtle)] p-2.5 sm:grid-cols-4">
           {run.steps.map((step) => {
             const isExpanded = expandedStepId === step.id;
+            const badgeStyle =
+              step.status === "completed"
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.22)]"
+                : step.status === "running"
+                  ? "border-[#4f46e5]/50 bg-[#4f46e5]/18 text-[var(--violet)]"
+                  : step.status === "failed"
+                    ? "border-rose-500/40 bg-rose-500/15 text-rose-500"
+                    : step.status === "needs_revision"
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-500"
+                      : "border-[var(--line)] bg-[var(--surface)] text-[var(--muted)]";
             const icon =
               step.status === "completed" ? (
-                <span className="text-emerald-500">✓</span>
+                <span>✓</span>
               ) : step.status === "running" ? (
                 <Spinner className="h-3 w-3" />
               ) : step.status === "failed" ? (
-                <span className="text-rose-500">!</span>
+                <span>!</span>
               ) : step.status === "needs_revision" ? (
-                <span className="text-amber-500">?</span>
+                <span>?</span>
               ) : (
-                <span className="text-[var(--muted)]">{step.stepIndex + 1}</span>
+                <span>{step.stepIndex + 1}</span>
               );
 
             return (
@@ -98,16 +149,16 @@ export function WorkflowStepTracker({
                 key={step.id}
                 type="button"
                 onClick={() => setExpandedStepId(isExpanded ? null : step.id)}
-                className={`flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition ${isExpanded
-                  ? "border-[#4f46e5] bg-[#4f46e5]/12 text-[var(--ink)]"
+                className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-[11px] transition-all duration-200 hover:-translate-y-0.5 ${isExpanded
+                  ? "border-[#4f46e5] bg-[#4f46e5]/12 text-[var(--ink)] shadow-[0_10px_24px_-16px_rgba(79,70,229,0.55)]"
                   : step.status === "completed"
                     ? "border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[#4f46e5]/40"
                     : step.status === "running"
                       ? "border-[#4f46e5]/40 bg-[#4f46e5]/10 text-[var(--ink)]"
-                      : "border-transparent bg-transparent text-[var(--muted)] hover:text-[var(--ink)]"
+                      : "border-transparent bg-transparent text-[var(--muted)] hover:border-[var(--line)] hover:text-[var(--ink)]"
                   }`}
               >
-                <span className="flex h-4 w-4 shrink-0 items-center justify-center text-[10px] font-bold">
+                <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-bold ${badgeStyle}`}>
                   {icon}
                 </span>
                 <span className="truncate font-medium">{step.title}</span>

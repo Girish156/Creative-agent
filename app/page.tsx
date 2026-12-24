@@ -73,13 +73,10 @@ import {
   getRecentsSnapshot,
   getActiveChatIdServerSnapshot,
   getActiveChatIdSnapshot,
-  getDbStatusServerSnapshot,
-  getDbStatusSnapshot,
   loadFromSupabase,
   removeRecent,
   setStoredActiveChatId,
   subscribeActiveChatId,
-  subscribeDbStatus,
   subscribeRecents,
   upsertRecent,
   type AttachmentItem,
@@ -150,11 +147,6 @@ export default function Home() {
     getRecentsSnapshot,
     getRecentsServerSnapshot,
   );
-  const dbStatus = useSyncExternalStore(
-    subscribeDbStatus,
-    getDbStatusSnapshot,
-    getDbStatusServerSnapshot,
-  );
 
   const activeChat = useMemo(
     () => (activeChatId ? recents.find((c) => c.id === activeChatId) : undefined),
@@ -214,6 +206,7 @@ export default function Home() {
   const [urlInputOpen, setUrlInputOpen] = useState(false);
   const [urlDraft, setUrlDraft] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [uploadingFileName, setUploadingFileName] = useState<string | null>(null);
   const [busyChats, setBusyChats] = useState<Record<string, boolean>>({});
   const busy = activeChatId ? Boolean(busyChats[activeChatId]) : false;
   const [confirmNewChatOpen, setConfirmNewChatOpen] = useState(false);
@@ -275,6 +268,8 @@ export default function Home() {
   const catalogRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const resumedIdsRef = useRef<Set<string>>(new Set());
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const sessionAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     try {
@@ -290,10 +285,12 @@ export default function Home() {
     }
 
     let active = true;
-    fetch("/api/auth/session")
+    const sessionController = new AbortController();
+    sessionAbortRef.current = sessionController;
+    fetch("/api/auth/session", { cache: "no-store", signal: sessionController.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!active) return;
+        if (!active || sessionController.signal.aborted) return;
         if (data?.user) {
           setAuthUser(data.user as AuthUser);
           void loadFromSupabase();
@@ -765,6 +762,29 @@ export default function Home() {
     requestAnimationFrame(() => promptRef.current?.focus());
   }
 
+  function prepareNextStep(
+    item: AttachmentItem,
+    options: {
+      mode: MediaScope;
+      role: "edit" | "reference";
+      suggestedPrompt: string;
+    },
+  ) {
+    handleMediaModeChange(options.mode);
+    setAttachment({
+      ...item,
+      role: options.role,
+    });
+    setPrompt(options.suggestedPrompt);
+    requestAnimationFrame(() => {
+      const el = promptRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(options.suggestedPrompt.length, options.suggestedPrompt.length);
+      }
+    });
+  }
+
   function handleSubmitClarification(turn: Turn, answers: Record<string, string>) {
     if (busy || !activeChatId) return;
     const roleAnswer = answers.attachment_role?.trim().toLowerCase();
@@ -784,17 +804,39 @@ export default function Home() {
     });
   }
 
+  function cancelUpload() {
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    setUploading(false);
+    setUploadingFileName(null);
+    if (fileRef.current) fileRef.current.value = "";
+    pushToast({
+      tone: "info",
+      title: "Upload Cancelled",
+      message: "Media upload was cancelled.",
+    });
+  }
+
   async function onFile(file?: File) {
     if (!file) return;
+    uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setUploading(true);
+    setUploadingFileName(file.name);
     try {
       const chatId = activeChatId ?? crypto.randomUUID();
       if (!activeChatId) setStoredActiveChatId(chatId);
       const fd = new FormData();
       fd.append("file", file);
       fd.append("projectId", chatId);
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const res = await fetch("/api/upload", {
+        method: "POST",
+        body: fd,
+        signal: controller.signal,
+      });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(data.error);
       setAttachment({
         url: data.url,
@@ -815,13 +857,23 @@ export default function Home() {
         message: `${file.name} is ready in the composer.`,
       });
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
       pushToast({
         tone: "error",
         title: "Upload Failed",
         message: err instanceof Error ? err.message : "Upload failed.",
       });
     } finally {
-      setUploading(false);
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+        setUploading(false);
+        setUploadingFileName(null);
+      }
       if (fileRef.current) fileRef.current.value = "";
     }
   }
@@ -865,6 +917,10 @@ export default function Home() {
   }
 
   function performNewChat() {
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    setUploading(false);
+    setUploadingFileName(null);
     setConfirmNewChatOpen(false);
     setStoredActiveChatId(undefined);
     setPrompt("");
@@ -1180,9 +1236,22 @@ export default function Home() {
       {(attachment || uploading) && (
         <div className="mb-2.5 flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink)] backdrop-blur-md">
           {uploading ? (
-            <span className="flex items-center gap-2">
-              <Spinner /> Uploading media…
-            </span>
+            <>
+              <span className="flex min-w-0 flex-1 items-center gap-2">
+                <Spinner />
+                <span className="truncate font-medium">
+                  Uploading {uploadingFileName ? `${uploadingFileName}…` : "media…"}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={cancelUpload}
+                className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-500 transition hover:bg-rose-500/20"
+              >
+                <span>✕</span>
+                <span>Cancel</span>
+              </button>
+            </>
           ) : attachment?.kind === "image" ? (
             <>
               {attachment.role === "edit" && (
@@ -1571,19 +1640,9 @@ export default function Home() {
             <div className="prism-glass flex h-full flex-col overflow-hidden rounded-[26px]">
               <div className="flex items-center justify-between border-b border-[var(--line)] px-3.5 py-3">
                 {sidebarOpen && (
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="prism-logo-mark flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-white shadow-sm">
-                      <PrismIcon className="h-4 w-4" />
-                    </span>
-                    <div className="min-w-0">
-                      <span className="font-display block truncate text-xs font-bold tracking-wide text-[var(--ink)]">
-                        Creative Agent
-                      </span>
-                      <span className="block text-[10px] tracking-widest uppercase text-[var(--violet)] font-semibold">
-                        Prism Atelier
-                      </span>
-                    </div>
-                  </div>
+                  <span className="text-[11px] font-bold uppercase tracking-[0.2em] text-[var(--muted)]">
+                    Workspace
+                  </span>
                 )}
                 <div className="ml-auto flex items-center gap-1">
                   {sidebarOpen && (
@@ -1638,7 +1697,7 @@ export default function Home() {
                   >
                     <span className="flex items-center gap-2">
                       <PlusChatIcon className="h-4 w-4 text-white" />
-                      <span>New Canvas</span>
+                      <span>New Chat</span>
                     </span>
                     <span className="text-[11px] opacity-85 transition group-hover:opacity-100">✦</span>
                   </button>
@@ -1764,43 +1823,14 @@ export default function Home() {
                       })}
                     </div>
                   )}
-
-                  {dbStatus.loaded && (
-                    <div className="mt-2.5 border-t border-[var(--line)] pt-2.5 px-1">
-                      {dbStatus.configured ? (
-                        <div
-                          title={dbStatus.error || "Connected to Supabase Postgres"}
-                          className={`inline-flex w-full items-center gap-2 rounded-full border px-3 py-1.5 text-[11px] font-medium ${dbStatus.error
-                            ? "border-amber-500/40 bg-amber-500/12 text-[var(--ink)]"
-                            : "border-emerald-500/35 bg-emerald-500/12 text-[var(--ink)]"
-                            }`}
-                        >
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${dbStatus.error ? "bg-amber-500" : "bg-emerald-500"
-                              }`}
-                          />
-                          <span className="truncate">
-                            {dbStatus.error ? "Supabase schema needed" : "Supabase connected"}
-                          </span>
-                        </div>
-                      ) : (
-                        <div
-                          title="Add NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY (or NEXT_PUBLIC_SUPABASE_ANON_KEY) to .env.local"
-                          className="inline-flex w-full items-center gap-2 rounded-full border border-amber-500/40 bg-amber-500/12 px-3 py-1.5 text-[11px] font-medium text-[var(--ink)]"
-                        >
-                          <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />
-                          <span className="truncate">Add Supabase keys to .env.local</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
                 </div>
               ) : (
                 <div className="hidden flex-1 flex-col items-center gap-2 py-3 md:flex">
                   <button
                     type="button"
                     onClick={newChat}
-                    title="New Canvas"
+                    title="New Chat"
+                    aria-label="New Chat"
                     className="rounded-xl bg-[#4f46e5] p-2 text-white shadow-md transition hover:-translate-y-0.5 hover:scale-105 hover:bg-[#4338ca]"
                   >
                     <PlusChatIcon className="h-4 w-4" />
@@ -1840,12 +1870,17 @@ export default function Home() {
                 <SidebarIcon className="h-4 w-4" />
               </button>
             )}
-            <span className="prism-logo-mark flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-white shadow-sm">
-              <PrismIcon className="h-4 w-4" />
+            <span className="prism-logo-mark flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl text-white">
+              <PrismIcon className="h-5 w-5" />
             </span>
-            <h1 className="font-display truncate text-sm font-bold tracking-tight text-[var(--ink)] sm:text-base">
-              Creative Agent
-            </h1>
+            <div className="min-w-0">
+              <h1 className="font-display truncate text-sm font-bold tracking-tight text-[var(--ink)] sm:text-base">
+                Creative Agent
+              </h1>
+              <span className="hidden text-[9px] font-semibold uppercase tracking-[0.2em] text-[var(--violet)] sm:block">
+                Studio Atelier
+              </span>
+            </div>
             <span className="hidden items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--ink)] lg:inline-flex">
               <span className={`h-1.5 w-1.5 rounded-full ${busy ? "animate-ping bg-[#4f46e5]" : "bg-emerald-500"}`} />
               {busy ? "Generating" : "Studio Ready"}
@@ -1900,8 +1935,8 @@ export default function Home() {
                 </div>
                 <button
                   type="button"
-                  onClick={async () => {
-                    await fetch("/api/auth/logout", { method: "POST" }).catch(() => { });
+                  onClick={() => {
+                    sessionAbortRef.current?.abort();
                     setAuthUser(null);
                     setBuyCreditsOpen(false);
                     setUserMediaModalOpen(false);
@@ -1915,6 +1950,11 @@ export default function Home() {
                     setSearchQuery("");
                     setSearchOpen(false);
                     performNewChat();
+                    void fetch("/api/auth/logout", {
+                      method: "POST",
+                      keepalive: true,
+                      cache: "no-store",
+                    }).catch(() => { });
                   }}
                   title="Log out"
                   aria-label="Log out"
@@ -1946,16 +1986,6 @@ export default function Home() {
                 <span>Log in</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={newChat}
-              title="New chat"
-              aria-label="New chat"
-              className="sheen-btn flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-semibold text-[var(--ink)] shadow-xs backdrop-blur-xl transition-all duration-200 hover:-translate-y-0.5 hover:border-[#4f46e5]/45 active:translate-y-0 sm:h-9 sm:px-3.5 sm:text-sm"
-            >
-              <PlusChatIcon className="h-3.5 w-3.5 text-[var(--violet)]" />
-              <span className="hidden min-[420px]:inline">New chat</span>
-            </button>
           </div>
         </header>
 
@@ -1979,10 +2009,6 @@ export default function Home() {
                 </div>
 
                 <div className="min-w-0 flex-1">
-                  <div className="relative mb-3 inline-flex items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--ink)] backdrop-blur-md shadow-xs">
-                    <SparklesIcon className="h-3.5 w-3.5 text-[var(--violet)]" />
-                    <span>Visual Direction · Image &amp; Video Atelier</span>
-                  </div>
                   <h2 className="prism-hero-title">
                     What do you want to create?
                   </h2>
@@ -2413,6 +2439,7 @@ export default function Home() {
                       interactive={i === turns.length - 1 && !busy}
                       activeStream={i === turns.length - 1 && busy}
                       onEditAsset={attachAssetForEdit}
+                      onPlanNextStep={prepareNextStep}
                       onAnswer={(req, answer) => {
                         const chatId = activeChatId ?? crypto.randomUUID();
                         if (!activeChatId) setStoredActiveChatId(chatId);
@@ -2606,6 +2633,7 @@ function AgentTurn({
   interactive,
   activeStream,
   onEditAsset,
+  onPlanNextStep,
   onAnswer,
   onRetry,
 }: {
@@ -2614,6 +2642,14 @@ function AgentTurn({
   interactive: boolean;
   activeStream: boolean;
   onEditAsset: (item: AttachmentItem) => void;
+  onPlanNextStep: (
+    item: AttachmentItem,
+    options: {
+      mode: MediaScope;
+      role: "edit" | "reference";
+      suggestedPrompt: string;
+    },
+  ) => void;
   onAnswer: (req: AgentInputRequest, answer: AgentAnswer) => void;
   onRetry: () => void;
 }) {
@@ -2686,7 +2722,7 @@ function AgentTurn({
       )}
 
       {artifacts.length > 0 && (
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3.5 sm:grid-cols-2">
           {artifacts.flatMap((a) =>
             (Array.isArray(a.files) ? a.files : []).map((f) =>
               f.mode === "edit" && f.sourceAssetId ? (
@@ -2702,20 +2738,189 @@ function AgentTurn({
                   onEdit={onEditAsset}
                 />
               ) : (
-                <Media
-                  key={a.id + f.url}
-                  url={f.url}
-                  mime={f.mime}
-                  mediaType={a.mediaType}
-                  mediaId={f.mediaId ?? undefined}
-                  falUrl={f.falUrl ?? undefined}
-                  onEdit={onEditAsset}
-                />
+                <Tilt3DPanel key={a.id + f.url} maxTilt={4.5} scale={1.015}>
+                  <Media
+                    url={f.url}
+                    mime={f.mime}
+                    mediaType={a.mediaType}
+                    mediaId={f.mediaId ?? undefined}
+                    falUrl={f.falUrl ?? undefined}
+                    onEdit={onEditAsset}
+                  />
+                </Tilt3DPanel>
               ),
             ),
           )}
         </div>
       )}
+
+      {/* Step-by-step Next Planning Card shown below generated images/videos */}
+      {interactive &&
+        !working &&
+        artifacts.length > 0 &&
+        (() => {
+          const primaryArtifact = artifacts[0];
+          const primaryFile = Array.isArray(primaryArtifact?.files)
+            ? primaryArtifact.files[0]
+            : undefined;
+          if (!primaryFile) return null;
+          const kind =
+            primaryArtifact.mediaType === "video" || primaryFile.mime.startsWith("video/")
+              ? "video"
+              : "image";
+          const baseItem: AttachmentItem = {
+            url: primaryFile.url,
+            falUrl: primaryFile.falUrl ?? undefined,
+            mediaId: primaryFile.mediaId ?? undefined,
+            kind,
+            role: "reference",
+            name: kind === "video" ? "Generated video" : "Generated image",
+            mime: primaryFile.mime,
+          };
+
+          const steps =
+            kind === "image"
+              ? [
+                  {
+                    badge: "Edit",
+                    title: "Edit This Image",
+                    subtitle: "Modify objects, colors, or details",
+                    onClick: () =>
+                      onPlanNextStep(baseItem, {
+                        mode: "image",
+                        role: "edit",
+                        suggestedPrompt: "Edit this image to ",
+                      }),
+                  },
+                  {
+                    badge: "Video",
+                    title: "Animate to Video",
+                    subtitle: "Turn this still into smooth motion",
+                    onClick: () =>
+                      onPlanNextStep(baseItem, {
+                        mode: "video",
+                        role: "reference",
+                        suggestedPrompt:
+                          "Animate this image with smooth cinematic camera motion and natural movement.",
+                      }),
+                  },
+                  {
+                    badge: "Scene",
+                    title: "Plan Next Scene",
+                    subtitle: "Continue story with consistent look",
+                    onClick: () =>
+                      onPlanNextStep(baseItem, {
+                        mode: "image",
+                        role: "reference",
+                        suggestedPrompt:
+                          "Create the next scene keeping the exact same subject and visual style: ",
+                      }),
+                  },
+                  {
+                    badge: "Restyle",
+                    title: "Restyle Lighting",
+                    subtitle: "Try golden hour, studio, or neon mood",
+                    onClick: () =>
+                      onPlanNextStep(baseItem, {
+                        mode: "image",
+                        role: "edit",
+                        suggestedPrompt:
+                          "Restyle lighting and mood while keeping the subject intact: ",
+                      }),
+                  },
+                ]
+              : [
+                  {
+                    badge: "Next",
+                    title: "Plan Next Scene",
+                    subtitle: "Continue the sequence in same style",
+                    onClick: () =>
+                      onPlanNextStep(baseItem, {
+                        mode: "video",
+                        role: "reference",
+                        suggestedPrompt:
+                          "Continue with the next connected scene matching this visual mood and pacing: ",
+                      }),
+                  },
+                  {
+                    badge: "Remix",
+                    title: "Alternate Motion",
+                    subtitle: "Try different camera angle or pacing",
+                    onClick: () =>
+                      onPlanNextStep(baseItem, {
+                        mode: "video",
+                        role: "reference",
+                        suggestedPrompt:
+                          "Create an alternate variation with dynamic camera movement and lighting: ",
+                      }),
+                  },
+                  {
+                    badge: "Image",
+                    title: "Create Keyframe Still",
+                    subtitle: "Generate a crisp companion poster image",
+                    onClick: () =>
+                      onPlanNextStep(baseItem, {
+                        mode: "image",
+                        role: "reference",
+                        suggestedPrompt:
+                          "Create a high-resolution companion keyframe image inspired by this video: ",
+                      }),
+                  },
+                ];
+
+          return (
+            <Tilt3DPanel
+              maxTilt={3}
+              scale={1.005}
+              className="studio-3d-next-card animate-spring-pop prism-glass rounded-[24px] p-4"
+            >
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+                <div className="flex items-center gap-2 text-[11px] font-semibold">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-emerald-500">
+                    ✓ 1. Planned
+                  </span>
+                  <span className="text-[var(--muted)]">→</span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-emerald-500">
+                    ✓ 2. Generated
+                  </span>
+                  <span className="text-[var(--muted)]">→</span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[#4f46e5]/15 px-2.5 py-0.5 text-[var(--violet)]">
+                    ✦ 3. Plan Next Step
+                  </span>
+                </div>
+                <span className="text-[11px] text-[var(--muted)]">
+                  Pick a step to continue seamlessly
+                </span>
+              </div>
+
+              <div className={`grid gap-2 sm:grid-cols-2 ${steps.length >= 4 ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
+                {steps.map((st) => (
+                  <button
+                    key={st.title}
+                    type="button"
+                    onClick={st.onClick}
+                    className="group flex flex-col justify-between rounded-2xl border border-[var(--line)] bg-[var(--surface-subtle)] p-3 text-left transition-all duration-200 hover:-translate-y-1 hover:border-[#4f46e5]/50 hover:bg-[var(--surface)] hover:shadow-[0_14px_26px_-14px_rgba(79,70,229,0.5)]"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded-full bg-[#4f46e5]/12 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--violet)]">
+                          {st.badge}
+                        </span>
+                        <span className="text-xs text-[var(--muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--violet)]">
+                          →
+                        </span>
+                      </div>
+                      <p className="mt-2 text-xs font-bold text-[var(--ink)]">{st.title}</p>
+                      <p className="mt-0.5 text-[11px] leading-snug text-[var(--muted)]">
+                        {st.subtitle}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </Tilt3DPanel>
+          );
+        })()}
 
       {failedOps.map((o) => (
         <OpenUICallout
@@ -2987,9 +3192,30 @@ function DownloadIcon({ className }: { className?: string }) {
 
 function PrismIcon({ className }: { className?: string }) {
   return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={className}>
-      <path d="M12 3 3 18h18L12 3Z" />
-      <path d="M12 3v15M12 12l9 6M12 12l-9 6" opacity="0.6" />
+    <svg viewBox="0 0 28 28" fill="none" className={className}>
+      {/* Back prism refraction facets */}
+      <path d="M14 3.5 4.5 21.5h19L14 3.5Z" fill="white" fillOpacity="0.14" />
+      <path d="M14 3.5 14 21.5h9.5L14 3.5Z" fill="white" fillOpacity="0.18" />
+      <path d="M14 3.5 4.5 21.5H14V3.5Z" fill="white" fillOpacity="0.06" />
+      {/* Crisp faceted outer & internal ridges */}
+      <path
+        d="M14 3.5 4.5 21.5h19L14 3.5Z"
+        stroke="white"
+        strokeWidth="1.65"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M14 3.5v10.2m0 0-9.5 7.8m9.5-7.8 9.5 7.8M14 13.7V21.5"
+        stroke="white"
+        strokeOpacity="0.72"
+        strokeWidth="1.3"
+        strokeLinejoin="round"
+      />
+      {/* Luminous apex sparkle */}
+      <path
+        d="M14 1.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z"
+        fill="#a5f3fc"
+      />
     </svg>
   );
 }
