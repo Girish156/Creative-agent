@@ -5,7 +5,9 @@ import {
   recordUserOwnedChatId,
 } from "@/lib/auth";
 import { getSupabaseServerClient, type ChatRow, type ChatTurnRow } from "@/lib/supabase";
+import { listWorkflowRunsForProject } from "@/lib/db-workflows";
 import type { RecentChat, StoredTurn } from "@/lib/catalog";
+import type { WorkflowRunRecord } from "@/lib/templates-types";
 
 type ChatPayload = {
   id?: string;
@@ -77,6 +79,16 @@ export async function GET() {
       return Response.json({ configured: true, chats: [], error: turnError.message }, { status: 500 });
     }
 
+    const runsList = await Promise.all(chatIds.map((id) => listWorkflowRunsForProject(id)));
+    const runsByChatAndTurn = new Map<string, WorkflowRunRecord>();
+    for (const runs of runsList) {
+      for (const r of runs) {
+        if (r.turnKey) {
+          runsByChatAndTurn.set(`${r.projectId}:${r.turnKey}`, r);
+        }
+      }
+    }
+
     const turnsByChat = new Map<string, StoredTurn[]>();
     for (const row of (turnRows ?? []) as ChatTurnRow[]) {
       const list = turnsByChat.get(row.chat_id) ?? [];
@@ -86,6 +98,7 @@ export async function GET() {
         imageUrl: row.image_url ?? undefined,
         attachment: (row.attachment as StoredTurn["attachment"]) ?? undefined,
         snap: (row.snap as StoredTurn["snap"]) ?? undefined,
+        workflowRun: runsByChatAndTurn.get(`${row.chat_id}:${row.key}`),
         error: row.error ?? undefined,
       });
       turnsByChat.set(row.chat_id, list);
@@ -191,29 +204,47 @@ export async function POST(req: Request) {
 
     const { data: existingTurnRows } = await supabase
       .from("chat_turns")
-      .select("key")
+      .select("key, snap, error")
       .eq("chat_id", chatId);
 
-    const staleKeys = ((existingTurnRows ?? []) as Array<{ key: string }>)
-      .map((r) => r.key)
-      .filter((k) => !currentKeys.has(k));
+    const existingTurnByKey = new Map<
+      string,
+      { snap: Record<string, unknown> | null; error: string | null }
+    >();
+    for (const r of (existingTurnRows ?? []) as Array<{
+      key: string;
+      snap: Record<string, unknown> | null;
+      error: string | null;
+    }>) {
+      existingTurnByKey.set(r.key, { snap: r.snap ?? null, error: r.error ?? null });
+    }
+
+    const staleKeys = Array.from(existingTurnByKey.keys()).filter((k) => !currentKeys.has(k));
 
     if (staleKeys.length > 0) {
       await supabase.from("chat_turns").delete().eq("chat_id", chatId).in("key", staleKeys);
     }
 
     if (turns.length > 0) {
-      const rows = turns.map((t, idx) => ({
-        key: t.key,
-        chat_id: chatId,
-        position: idx,
-        prompt: t.prompt,
-        image_url: t.imageUrl ?? null,
-        attachment: t.attachment ?? null,
-        snap: t.snap ?? null,
-        error: t.error ?? null,
-        updated_at: nowIso,
-      }));
+      const rows = turns.map((t, idx) => {
+        const existing = existingTurnByKey.get(t.key);
+        const existingPhase = (existing?.snap as { phase?: string } | null)?.phase;
+        const incomingPhase = (t.snap as { phase?: string } | undefined)?.phase;
+        const keepServerFinished =
+          existingPhase === "finished" && incomingPhase !== "finished";
+
+        return {
+          key: t.key,
+          chat_id: chatId,
+          position: idx,
+          prompt: t.prompt,
+          image_url: t.imageUrl ?? null,
+          attachment: t.attachment ?? null,
+          snap: keepServerFinished ? existing?.snap : (t.snap ?? null),
+          error: keepServerFinished ? existing?.error : (t.error ?? null),
+          updated_at: nowIso,
+        };
+      });
 
       const { error: turnsError } = await supabase.from("chat_turns").upsert(rows, { onConflict: "key" });
       if (turnsError) {

@@ -208,7 +208,9 @@ export default function Home() {
   const [uploading, setUploading] = useState(false);
   const [uploadingFileName, setUploadingFileName] = useState<string | null>(null);
   const [busyChats, setBusyChats] = useState<Record<string, boolean>>({});
+  const [stoppingChats, setStoppingChats] = useState<Record<string, boolean>>({});
   const busy = activeChatId ? Boolean(busyChats[activeChatId]) : false;
+  const stopping = activeChatId ? Boolean(stoppingChats[activeChatId]) : false;
   const [confirmNewChatOpen, setConfirmNewChatOpen] = useState(false);
   const [model, setModel] = useState<string | undefined>(DEFAULT_MODEL);
   const [videoModel, setVideoModel] = useState<string | undefined>(undefined);
@@ -270,8 +272,16 @@ export default function Home() {
   const resumedIdsRef = useRef<Set<string>>(new Set());
   const uploadAbortRef = useRef<AbortController | null>(null);
   const sessionAbortRef = useRef<AbortController | null>(null);
+  const activeAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const cancelledChatsRef = useRef<Set<string>>(new Set());
+  const isPageUnloadingRef = useRef(false);
 
   useEffect(() => {
+    const onUnload = () => {
+      isPageUnloadingRef.current = true;
+    };
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onUnload);
     try {
       const saved = window.localStorage.getItem("prism-atelier-theme");
       if (saved === "dark" || saved === "light") {
@@ -347,6 +357,8 @@ export default function Home() {
       .catch(() => { });
     return () => {
       active = false;
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onUnload);
     };
   }, []);
 
@@ -394,6 +406,79 @@ export default function Home() {
     }
   }
 
+  async function stopGeneration(chatId: string, targetTurn?: Turn) {
+    const chat = getRecentsSnapshot().find((c) => c.id === chatId);
+    const activeTurn = targetTurn ?? chat?.turns[chat.turns.length - 1];
+    cancelledChatsRef.current.add(chatId);
+    setStoppingChats((m) => ({ ...m, [chatId]: true }));
+
+    try {
+      const controller = activeAbortControllersRef.current.get(chatId);
+      controller?.abort();
+      activeAbortControllersRef.current.delete(chatId);
+
+      await fetch("/api/agent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "cancel",
+          responseId: activeTurn?.snap?.id,
+          projectId: chatId,
+          turnKey: activeTurn?.key,
+          runId: activeTurn?.workflowRun?.id,
+        }),
+      }).catch(() => { });
+
+      if (chat && activeTurn) {
+        const cancelledRun = activeTurn.workflowRun
+          ? {
+              ...activeTurn.workflowRun,
+              status: "failed" as const,
+              steps: activeTurn.workflowRun.steps.map((s) =>
+                s.status === "running"
+                  ? {
+                      ...s,
+                      status: "failed" as const,
+                      outputPayload: {
+                        ...s.outputPayload,
+                        summary: "Generation stopped by user",
+                      },
+                    }
+                  : s,
+              ),
+            }
+          : activeTurn.workflowRun;
+        const nextTurns = chat.turns.map((t) =>
+          t.key === activeTurn.key
+            ? {
+                ...t,
+                error: "Generation stopped by user.",
+                clarification: undefined,
+                ...(cancelledRun ? { workflowRun: cancelledRun } : {}),
+              }
+            : t,
+        );
+        upsertRecent({
+          ...chat,
+          turns: nextTurns,
+          updatedAt: Date.now(),
+        });
+      }
+
+      pushToast({
+        tone: "info",
+        title: "Generation Stopped",
+        message: "The active image or video generation was terminated.",
+      });
+    } finally {
+      setStoppingChats((m) => {
+        const next = { ...m };
+        delete next[chatId];
+        return next;
+      });
+    }
+  }
+
   async function drive(
     chatId: string,
     baseTurnsList: Turn[],
@@ -402,6 +487,9 @@ export default function Home() {
     body: AgentBody,
   ) {
     setBusyChats((m) => ({ ...m, [chatId]: true }));
+    cancelledChatsRef.current.delete(chatId);
+    const controller = new AbortController();
+    activeAbortControllersRef.current.set(chatId, controller);
     let last: Snapshot | undefined;
     let currentTurns = baseTurnsList;
     let currentConvId = baseConvId;
@@ -422,9 +510,11 @@ export default function Home() {
 
     try {
       for (let attempt = 0; attempt < 4; attempt++) {
+        if (controller.signal.aborted || cancelledChatsRef.current.has(chatId)) break;
         const res = await fetch("/api/agent", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify(
             attempt === 0
               ? body
@@ -565,8 +655,18 @@ export default function Home() {
       }
       void refreshAssets(chatId);
     } catch (err) {
-      commitTurn({ error: err instanceof Error ? err.message : "Something went wrong." });
+      if (cancelledChatsRef.current.has(chatId)) {
+        commitTurn({ error: "Generation stopped by user." });
+      } else if (
+        isPageUnloadingRef.current ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        // Browser is unloading / refreshing — leave server-side background job running cleanly
+      } else {
+        commitTurn({ error: err instanceof Error ? err.message : "Something went wrong." });
+      }
     } finally {
+      activeAbortControllersRef.current.delete(chatId);
       setBusyChats((m) => {
         const next = { ...m };
         delete next[chatId];
@@ -579,8 +679,17 @@ export default function Home() {
   useEffect(() => {
     if (!activeChatId || busyChats[activeChatId] || turns.length === 0) return;
     const lastTurn = turns[turns.length - 1];
+    if (lastTurn.error) return;
+
     const responseId = lastTurn?.snap?.id;
-    if (!responseId || lastTurn.error || isStopped(lastTurn.snap)) return;
+    if (!responseId) {
+      // Refresh occurred right after sending before first snapshot reached client; re-poll Supabase
+      const poll = setTimeout(() => {
+        void loadFromSupabase();
+      }, 1400);
+      return () => clearTimeout(poll);
+    }
+    if (isStopped(lastTurn.snap)) return;
     if (resumedIdsRef.current.has(responseId)) return;
 
     resumedIdsRef.current.add(responseId);
@@ -1549,15 +1658,28 @@ export default function Home() {
               direction={isLanding ? "down" : "up"}
               compact
             />
-            <button
-              type="submit"
-              disabled={busy || uploading || (!(prompt ?? "").trim() && !activeTemplate)}
-              title={(prompt ?? "").trim() || activeTemplate ? "Generate" : "Type a prompt first"}
-              className="ca-create flex h-8 items-center gap-1.5 rounded-full bg-gradient-to-r from-[#4f46e5] to-[#3730a3] px-4 text-xs font-semibold text-white shadow-[0_10px_26px_-8px_rgba(79,70,229,0.5)] enabled:active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <SparklesIcon className="h-3.5 w-3.5" />
-              <span>{busy ? "Generating…" : "Generate"}</span>
-            </button>
+            {busy && activeChatId ? (
+              <button
+                type="button"
+                disabled={stopping}
+                onClick={() => void stopGeneration(activeChatId)}
+                title="Stop generation"
+                className="flex h-8 items-center gap-1.5 rounded-full border border-rose-500/45 bg-rose-500/12 px-4 text-xs font-semibold text-rose-500 shadow-xs transition hover:-translate-y-0.5 hover:bg-rose-500/22 disabled:opacity-50"
+              >
+                <span className="inline-block h-2.5 w-2.5 rounded-[2px] bg-current" />
+                <span>{stopping ? "Stopping…" : "Stop"}</span>
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={uploading || (!(prompt ?? "").trim() && !activeTemplate)}
+                title={(prompt ?? "").trim() || activeTemplate ? "Generate" : "Type a prompt first"}
+                className="ca-create flex h-8 items-center gap-1.5 rounded-full bg-gradient-to-r from-[#4f46e5] to-[#3730a3] px-4 text-xs font-semibold text-white shadow-[0_10px_26px_-8px_rgba(79,70,229,0.5)] enabled:active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <SparklesIcon className="h-3.5 w-3.5" />
+                <span>Generate</span>
+              </button>
+            )}
           </div>
         </div>
       </Tilt3DPanel>
@@ -2438,6 +2560,12 @@ export default function Home() {
                       themeMode={theme}
                       interactive={i === turns.length - 1 && !busy}
                       activeStream={i === turns.length - 1 && busy}
+                      stopping={stopping}
+                      onStop={
+                        activeChatId && i === turns.length - 1 && busy
+                          ? () => void stopGeneration(activeChatId, t)
+                          : undefined
+                      }
                       onEditAsset={attachAssetForEdit}
                       onPlanNextStep={prepareNextStep}
                       onAnswer={(req, answer) => {
@@ -2632,6 +2760,8 @@ function AgentTurn({
   themeMode,
   interactive,
   activeStream,
+  stopping,
+  onStop,
   onEditAsset,
   onPlanNextStep,
   onAnswer,
@@ -2641,6 +2771,8 @@ function AgentTurn({
   themeMode: "light" | "dark";
   interactive: boolean;
   activeStream: boolean;
+  stopping?: boolean;
+  onStop?: () => void;
   onEditAsset: (item: AttachmentItem) => void;
   onPlanNextStep: (
     item: AttachmentItem,
@@ -2694,9 +2826,22 @@ function AgentTurn({
               <span className="font-semibold text-[var(--ink)]">
                 {o.progress?.message || `Running ${o.name}…`}
               </span>
-              <span className="ml-auto rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--violet)]">
-                {pct !== null ? `${pct}%` : o.status === "queued" ? "Queued" : "In progress"}
-              </span>
+              <div className="ml-auto flex items-center gap-2">
+                <span className="rounded-full border border-[var(--line)] bg-[var(--surface-subtle)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--violet)]">
+                  {pct !== null ? `${pct}%` : o.status === "queued" ? "Queued" : "In progress"}
+                </span>
+                {activeStream && onStop && (
+                  <button
+                    type="button"
+                    disabled={stopping}
+                    onClick={onStop}
+                    className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-rose-500 transition hover:bg-rose-500/20 disabled:opacity-50"
+                  >
+                    <span className="inline-block h-2 w-2 rounded-[1px] bg-current" />
+                    <span>{stopping ? "Stopping…" : "Stop"}</span>
+                  </button>
+                )}
+              </div>
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-subtle)]">
               {pct !== null ? (
@@ -2714,8 +2859,21 @@ function AgentTurn({
       })}
       {working && running.length === 0 && (
         <div className="prism-glass space-y-3 rounded-3xl p-4">
-          <div className="flex items-center gap-2 text-sm font-medium text-[var(--muted)]">
-            <Spinner /> {s ? (s.activity ? `${s.activity}…` : "Thinking…") : "Starting…"}
+          <div className="flex items-center justify-between gap-2 text-sm font-medium text-[var(--muted)]">
+            <span className="flex items-center gap-2">
+              <Spinner /> {s ? (s.activity ? `${s.activity}…` : "Thinking…") : "Starting…"}
+            </span>
+            {activeStream && onStop && (
+              <button
+                type="button"
+                disabled={stopping}
+                onClick={onStop}
+                className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-rose-500 transition hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                <span className="inline-block h-2 w-2 rounded-[1px] bg-current" />
+                <span>{stopping ? "Stopping…" : "Stop"}</span>
+              </button>
+            )}
           </div>
           <div className="prism-skeleton h-32 w-full rounded-2xl border border-[var(--line)]" />
         </div>

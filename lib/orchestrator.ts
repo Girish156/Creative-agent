@@ -19,6 +19,7 @@ import {
   findTemplateByIdOrSlug,
   listProjectAssets,
   loadWorkflowRunByStepOrId,
+  persistTurnSnapshotToDb,
   updateWorkflowRunStatus,
   updateWorkflowStepState,
 } from "@/lib/db-workflows";
@@ -409,6 +410,7 @@ export async function settleGeneratedCredits(params: {
     amount: charge.credits,
     modelName: charge.rate.name,
     detail: charge.breakdown,
+    responseId: params.snapshot.id,
   });
 
   params.send({
@@ -479,6 +481,14 @@ export async function finalizeWorkflowStream(params: {
 
   if (params.lastPhase === "waiting_for_input") {
     run = await updateWorkflowRunStatus(run, { status: "clarifying" });
+    await persistTurnSnapshotToDb({
+      chatId: params.projectId,
+      turnKey: params.turnKey,
+      userId: params.userId,
+      prompt: params.promptText,
+      conversationId: lastSnap?.conversationId,
+      snap: lastSnap,
+    });
     params.send({ type: "workflow_run", run });
     return lastSnap;
   }
@@ -486,12 +496,25 @@ export async function finalizeWorkflowStream(params: {
   if (!lastSnap || ["failed", "cancelled", "incomplete"].includes(lastSnap.status)) {
     run = await updateWorkflowRunStatus(run, { status: "failed" });
     const failingStep = params.progressState.generateStarted ? generateStep : planStep;
+    const stopSummary =
+      lastSnap?.status === "cancelled"
+        ? "Generation stopped by user"
+        : lastSnap?.error?.message || "Generation did not complete";
     if (failingStep) {
       await updateWorkflowStepState(run, failingStep.id, {
         status: "failed",
-        outputPayload: { summary: lastSnap?.error?.message || "Generation did not complete" },
+        outputPayload: { summary: stopSummary },
       });
     }
+    await persistTurnSnapshotToDb({
+      chatId: params.projectId,
+      turnKey: params.turnKey,
+      userId: params.userId,
+      prompt: params.promptText,
+      conversationId: lastSnap?.conversationId,
+      snap: lastSnap,
+      error: lastSnap?.status === "cancelled" ? "Generation stopped by user." : (lastSnap?.error?.message ?? undefined),
+    });
     params.send({ type: "workflow_run", run });
     return lastSnap;
   }
@@ -606,6 +629,15 @@ export async function finalizeWorkflowStream(params: {
   }
 
   run = await updateWorkflowRunStatus(run, { status: "completed" });
+  await persistTurnSnapshotToDb({
+    chatId: params.projectId,
+    turnKey: params.turnKey,
+    userId: params.userId,
+    prompt: params.promptText,
+    conversationId: lastSnap.conversationId,
+    snap: lastSnap,
+    error: null,
+  });
   const latestAssets = await listProjectAssets(params.projectId);
   params.send({
     type: "final_output",
@@ -951,11 +983,24 @@ export async function runOrchestratedWorkflow(
   );
 
   const progressState = { planCompleted: false, generateStarted: false };
+  let persistedInitialTurn = false;
 
   for await (const view of source) {
     lastView = view;
     lastSnap = toSnapshot(view);
     send({ type: "snapshot", snapshot: lastSnap });
+
+    if (!persistedInitialTurn && lastSnap.id) {
+      persistedInitialTurn = true;
+      await persistTurnSnapshotToDb({
+        chatId: projectId,
+        turnKey,
+        userId: body.userId,
+        prompt: hydratedMessage,
+        conversationId: lastSnap.conversationId,
+        snap: lastSnap,
+      });
+    }
 
     run = await advanceWorkflowProgress({
       run,
@@ -1097,9 +1142,22 @@ async function executePartialRevision(params: {
     { signal: params.signal },
   );
 
+  let persistedRevisionStart = false;
   for await (const view of source) {
     lastSnap = toSnapshot(view);
     params.send({ type: "snapshot", snapshot: lastSnap });
+
+    if (!persistedRevisionStart && lastSnap.id && updatedRun.turnKey) {
+      persistedRevisionStart = true;
+      await persistTurnSnapshotToDb({
+        chatId: updatedRun.projectId,
+        turnKey: updatedRun.turnKey,
+        userId: params.userId,
+        prompt: revisionPrompt,
+        conversationId: lastSnap.conversationId,
+        snap: lastSnap,
+      });
+    }
   }
 
   if (!lastSnap || ["failed", "cancelled", "incomplete"].includes(lastSnap.status)) {
@@ -1194,6 +1252,17 @@ async function executePartialRevision(params: {
   }
 
   const finishedRun = await updateWorkflowRunStatus(updatedRun, { status: "completed" });
+  if (updatedRun.turnKey) {
+    await persistTurnSnapshotToDb({
+      chatId: updatedRun.projectId,
+      turnKey: updatedRun.turnKey,
+      userId: params.userId,
+      prompt: revisionPrompt,
+      conversationId: lastSnap.conversationId,
+      snap: lastSnap,
+      error: null,
+    });
+  }
   const latestAssets = await listProjectAssets(updatedRun.projectId);
   params.send({
     type: "final_output",

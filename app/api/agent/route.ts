@@ -1,10 +1,14 @@
+import { after } from "next/server";
 import type { AgentAnswer, AgentResponseView } from "@fal-ai/client";
 import { fal, toSnapshot, type Snapshot } from "@/lib/fal";
 import { getSessionFromCookies, getUserCreditsBalance } from "@/lib/auth";
 import { DEFAULT_VIDEO_MODEL } from "@/lib/models";
 import {
   findTemplateByIdOrSlug,
+  loadTurnSnapshotFromDb,
   loadWorkflowRunByStepOrId,
+  markRunAndTurnCancelled,
+  persistTurnSnapshotToDb,
   updateWorkflowRunStatus,
 } from "@/lib/db-workflows";
 import {
@@ -41,6 +45,13 @@ type Body =
       runId?: string;
       model?: string;
       videoModel?: string;
+    }
+  | {
+      kind: "cancel";
+      responseId?: string;
+      projectId?: string;
+      turnKey?: string;
+      runId?: string;
     };
 
 export async function POST(req: Request) {
@@ -54,6 +65,26 @@ export async function POST(req: Request) {
 
   const body = (await req.json()) as Body;
   const enc = new TextEncoder();
+
+  if (body.kind === "cancel") {
+    let targetResponseId = body.responseId?.trim();
+    if (!targetResponseId && body.turnKey) {
+      const existingTurn = await loadTurnSnapshotFromDb(body.turnKey);
+      const snapId = (existingTurn?.snap as { id?: unknown } | null)?.id;
+      if (typeof snapId === "string" && snapId.trim()) {
+        targetResponseId = snapId.trim();
+      }
+    }
+    if (targetResponseId) {
+      await fal.agent.responses.cancel(targetResponseId).catch(() => null);
+    }
+    await markRunAndTurnCancelled({
+      projectId: body.projectId,
+      turnKey: body.turnKey,
+      runId: body.runId,
+    });
+    return Response.json({ ok: true, cancelled: true });
+  }
 
   if (body.kind === "answer" || body.kind === "resume") {
     if (body.kind === "answer") {
@@ -72,37 +103,71 @@ export async function POST(req: Request) {
     }
 
     const agent = fal.agent;
-    let source: AsyncIterable<AgentResponseView>;
+    const serverSignal = AbortSignal.timeout(290_000);
+    let source: AsyncIterable<AgentResponseView> | null = null;
+    let existingFinishedTurn: Awaited<ReturnType<typeof loadTurnSnapshotFromDb>> = null;
 
-    if (body.kind === "answer") {
-      try {
-        await agent.responses.answer(
-          body.responseId,
-          { input_request_id: body.inputRequestId, answer: body.answer },
-          { idempotencyKey: `${body.responseId}:${body.inputRequestId}` },
-        );
-      } catch (err) {
-        console.error(err);
-        return Response.json(
-          { error: "Could not send your answer. It may have expired; try sending a new message." },
-          { status: 502 },
-        );
+    if (body.kind === "resume" && body.turnKey) {
+      existingFinishedTurn = await loadTurnSnapshotFromDb(body.turnKey);
+      const snapPhase = (existingFinishedTurn?.snap as { phase?: string } | null)?.phase;
+      if (snapPhase !== "finished") {
+        existingFinishedTurn = null;
       }
-      source = agent.responses.stream(body.responseId, { signal: req.signal });
-    } else {
-      source = agent.responses.stream(body.responseId, { signal: req.signal });
     }
 
+    if (!existingFinishedTurn) {
+      if (body.kind === "answer") {
+        try {
+          await agent.responses.answer(
+            body.responseId,
+            { input_request_id: body.inputRequestId, answer: body.answer },
+            { idempotencyKey: `${body.responseId}:${body.inputRequestId}` },
+          );
+        } catch (err) {
+          console.error(err);
+          return Response.json(
+            { error: "Could not send your answer. It may have expired; try sending a new message." },
+            { status: 502 },
+          );
+        }
+        source = agent.responses.stream(body.responseId, { signal: serverSignal });
+      } else {
+        source = agent.responses.stream(body.responseId, { signal: serverSignal });
+      }
+    }
+
+    let resolveBackground!: () => void;
+    const backgroundWork = new Promise<void>((res) => {
+      resolveBackground = res;
+    });
+    let streamClosed = false;
+
     const stream = new ReadableStream({
+      cancel() {
+        streamClosed = true;
+      },
       async start(controller) {
-        const send = (obj: WorkflowStreamEvent) =>
-          controller.enqueue(enc.encode(JSON.stringify(obj) + "\n"));
+        const send = (obj: WorkflowStreamEvent) => {
+          if (streamClosed) return;
+          try {
+            controller.enqueue(enc.encode(JSON.stringify(obj) + "\n"));
+          } catch {
+            streamClosed = true;
+          }
+        };
         try {
           let activeRun = await loadWorkflowRunByStepOrId({
             runId: body.runId,
             projectId: body.projectId,
             turnKey: body.turnKey,
           });
+
+          if (existingFinishedTurn?.snap) {
+            if (activeRun) send({ type: "workflow_run", run: activeRun });
+            send({ type: "snapshot", snapshot: existingFinishedTurn.snap as unknown as Snapshot });
+            return;
+          }
+
           if (activeRun && activeRun.status !== "running") {
             activeRun = await updateWorkflowRunStatus(activeRun, { status: "running" });
             send({ type: "workflow_run", run: activeRun });
@@ -120,7 +185,7 @@ export async function POST(req: Request) {
 
           let lastView: AgentResponseView | undefined;
           let lastSnap: Snapshot | undefined;
-          for await (const view of source) {
+          for await (const view of source!) {
             lastView = view;
             lastSnap = toSnapshot(view);
             send({ type: "snapshot", snapshot: lastSnap });
@@ -170,6 +235,16 @@ export async function POST(req: Request) {
             lastSnap = { ...lastSnap, artifacts: reg.persistedArtifacts };
             send({ type: "snapshot", snapshot: lastSnap });
 
+            await persistTurnSnapshotToDb({
+              chatId: body.projectId,
+              turnKey: body.turnKey,
+              userId: session.id,
+              prompt: lastSnap.text || "Generated media",
+              conversationId: lastSnap.conversationId,
+              snap: lastSnap,
+              error: null,
+            });
+
             await settleGeneratedCredits({
               userId: session.id,
               userEmail: session.email,
@@ -182,19 +257,26 @@ export async function POST(req: Request) {
             });
           }
         } catch (err) {
-          if (!req.signal.aborted) {
-            console.error(err);
-            const raw = err instanceof Error ? err.message : "Agent request failed.";
-            const message = raw.includes("Provide a fal API key")
-              ? "Invalid or missing FAL_KEY in .env.local (expected format: <key_id>:<key_secret>)."
-              : raw;
-            send({ type: "error", error: message });
-          }
+          console.error(err);
+          const raw = err instanceof Error ? err.message : "Agent request failed.";
+          const message = raw.includes("Provide a fal API key")
+            ? "Invalid or missing FAL_KEY in .env.local (expected format: <key_id>:<key_secret>)."
+            : raw;
+          send({ type: "error", error: message });
         } finally {
-          controller.close();
+          if (!streamClosed) {
+            try {
+              controller.close();
+            } catch {
+              streamClosed = true;
+            }
+          }
+          resolveBackground();
         }
       },
     });
+
+    after(() => backgroundWork);
 
     return new Response(stream, {
       headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache" },
@@ -223,10 +305,25 @@ export async function POST(req: Request) {
     );
   }
 
+  let resolveBackground!: () => void;
+  const backgroundWork = new Promise<void>((res) => {
+    resolveBackground = res;
+  });
+  let streamClosed = false;
+  const serverSignal = AbortSignal.timeout(290_000);
+
   const stream = new ReadableStream({
+    cancel() {
+      streamClosed = true;
+    },
     async start(controller) {
       const send = (event: WorkflowStreamEvent) => {
-        controller.enqueue(enc.encode(JSON.stringify(event) + "\n"));
+        if (streamClosed) return;
+        try {
+          controller.enqueue(enc.encode(JSON.stringify(event) + "\n"));
+        } catch {
+          streamClosed = true;
+        }
       };
       try {
         await runOrchestratedWorkflow(
@@ -235,23 +332,30 @@ export async function POST(req: Request) {
             userId: session.id,
             userEmail: session.email,
           },
-          req.signal,
+          serverSignal,
           send,
         );
       } catch (err) {
-        if (!req.signal.aborted) {
-          console.error(err);
-          const raw = err instanceof Error ? err.message : "Agent request failed.";
-          const message = raw.includes("Provide a fal API key")
-            ? "Invalid or missing FAL_KEY in .env.local (expected format: <key_id>:<key_secret>)."
-            : raw;
-          send({ type: "error", error: message });
-        }
+        console.error(err);
+        const raw = err instanceof Error ? err.message : "Agent request failed.";
+        const message = raw.includes("Provide a fal API key")
+          ? "Invalid or missing FAL_KEY in .env.local (expected format: <key_id>:<key_secret>)."
+          : raw;
+        send({ type: "error", error: message });
       } finally {
-        controller.close();
+        if (!streamClosed) {
+          try {
+            controller.close();
+          } catch {
+            streamClosed = true;
+          }
+        }
+        resolveBackground();
       }
     },
   });
+
+  after(() => backgroundWork);
 
   return new Response(stream, {
     headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-cache" },

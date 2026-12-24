@@ -140,6 +140,7 @@ export async function addUserCredits(params: {
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   billingCycle?: string;
+  responseId?: string;
 }): Promise<number> {
   const current = await getUserCreditsBalance(params.userId, params.email);
   const delta = roundCredits(params.amount);
@@ -149,6 +150,13 @@ export async function addUserCredits(params: {
 
   try {
     const { data: existingMeta } = await supabase.auth.admin.getUserById(params.userId);
+    const prevSettled = Array.isArray(existingMeta?.user?.user_metadata?.settled_response_ids)
+      ? (existingMeta.user.user_metadata.settled_response_ids as string[])
+      : [];
+    if (params.responseId && prevSettled.includes(params.responseId)) {
+      return current;
+    }
+
     const prevPayments = Array.isArray(
       existingMeta?.user?.user_metadata?.fulfilled_razorpay_payments,
     )
@@ -157,12 +165,16 @@ export async function addUserCredits(params: {
     const nextPayments = params.razorpayPaymentId
       ? Array.from(new Set([...prevPayments, params.razorpayPaymentId])).slice(-50)
       : prevPayments;
+    const nextSettled = params.responseId
+      ? Array.from(new Set([...prevSettled, params.responseId])).slice(-100)
+      : prevSettled;
 
     await supabase.auth.admin.updateUserById(params.userId, {
       user_metadata: {
         ...(existingMeta?.user?.user_metadata ?? {}),
         credits: nextBalance,
         ...(params.razorpayPaymentId ? { fulfilled_razorpay_payments: nextPayments } : {}),
+        ...(params.responseId ? { settled_response_ids: nextSettled } : {}),
       },
     });
   } catch {
@@ -237,6 +249,7 @@ export async function deductUserCredits(params: {
   amount: number;
   modelName: string;
   detail?: string;
+  responseId?: string;
 }): Promise<{ balance: number; deducted: number }> {
   const charge = Math.max(0, roundCredits(params.amount));
   if (charge <= 0) {
@@ -253,6 +266,7 @@ export async function deductUserCredits(params: {
     email: params.email,
     amount: -charge,
     packageName: label,
+    responseId: params.responseId,
   });
 
   return { balance, deducted: charge };

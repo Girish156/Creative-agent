@@ -779,3 +779,140 @@ export async function listWorkflowRunsForProject(projectId: string): Promise<Wor
     return [];
   }
 }
+
+export async function loadTurnSnapshotFromDb(turnKey?: string | null): Promise<{
+  key: string;
+  chatId: string;
+  snap: Record<string, unknown> | null;
+  error: string | null;
+} | null> {
+  const cleanKey = turnKey?.trim();
+  if (!cleanKey) return null;
+  const supabase = getSupabaseServerClient();
+  if (!supabase) return null;
+  try {
+    const { data, error } = await supabase
+      .from("chat_turns")
+      .select("key, chat_id, snap, error")
+      .eq("key", cleanKey)
+      .maybeSingle();
+    if (error || !data) return null;
+    const row = data as {
+      key: string;
+      chat_id: string;
+      snap: Record<string, unknown> | null;
+      error: string | null;
+    };
+    return {
+      key: row.key,
+      chatId: row.chat_id,
+      snap: isObj(row.snap) ? row.snap : null,
+      error: row.error ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function persistTurnSnapshotToDb(params: {
+  chatId?: string | null;
+  turnKey?: string | null;
+  userId?: string | null;
+  prompt?: string | null;
+  conversationId?: string | null;
+  snap?: unknown;
+  error?: string | null;
+}): Promise<void> {
+  const chatId = params.chatId?.trim();
+  const turnKey = params.turnKey?.trim();
+  if (!chatId || !turnKey) return;
+  const supabase = getSupabaseServerClient();
+  if (!supabase) return;
+
+  try {
+    const nowIso = new Date().toISOString();
+    await ensureChatExists(supabase, chatId, params.prompt ?? undefined, params.userId);
+
+    const chatUpdate: Record<string, unknown> = { updated_at: nowIso };
+    if (params.conversationId) {
+      chatUpdate.conversation_id = params.conversationId;
+    }
+    await supabase.from("chats").update(chatUpdate).eq("id", chatId);
+
+    const { data: existingTurn } = await supabase
+      .from("chat_turns")
+      .select("key")
+      .eq("key", turnKey)
+      .maybeSingle();
+
+    if (existingTurn) {
+      const patch: Record<string, unknown> = { updated_at: nowIso };
+      if (params.snap !== undefined) patch.snap = params.snap;
+      if (params.error !== undefined) patch.error = params.error;
+      await supabase.from("chat_turns").update(patch).eq("key", turnKey);
+    } else {
+      const { count } = await supabase
+        .from("chat_turns")
+        .select("key", { count: "exact", head: true })
+        .eq("chat_id", chatId);
+
+      await supabase.from("chat_turns").insert({
+        key: turnKey,
+        chat_id: chatId,
+        position: typeof count === "number" ? count : 0,
+        prompt: params.prompt?.trim() || "Creative request",
+        snap: params.snap ?? null,
+        error: params.error ?? null,
+        updated_at: nowIso,
+      });
+    }
+  } catch {
+    // Non-fatal background sync guard
+  }
+}
+
+export async function markRunAndTurnCancelled(params: {
+  projectId?: string | null;
+  turnKey?: string | null;
+  runId?: string | null;
+}): Promise<void> {
+  const supabase = getSupabaseServerClient();
+  if (!supabase) return;
+
+  try {
+    const activeRun = await loadWorkflowRunByStepOrId({
+      runId: params.runId ?? undefined,
+      projectId: params.projectId ?? undefined,
+      turnKey: params.turnKey ?? undefined,
+    });
+    if (activeRun && activeRun.status !== "completed") {
+      await updateWorkflowRunStatus(activeRun, { status: "failed" });
+      for (const step of activeRun.steps) {
+        if (step.status === "running" || step.status === "needs_revision") {
+          await updateWorkflowStepState(activeRun, step.id, {
+            status: "failed",
+            outputPayload: {
+              ...(step.outputPayload ?? {}),
+              summary: "Generation stopped by user",
+            },
+          });
+        }
+      }
+    }
+
+    if (params.turnKey) {
+      const existing = await loadTurnSnapshotFromDb(params.turnKey);
+      const nextSnap = existing?.snap
+        ? { ...existing.snap, status: "cancelled", phase: "finished" }
+        : undefined;
+      await persistTurnSnapshotToDb({
+        chatId: params.projectId ?? existing?.chatId,
+        turnKey: params.turnKey,
+        snap: nextSnap,
+        error: "Generation stopped by user.",
+      });
+    }
+  } catch {
+    // Ignore cancellation persistence failure
+  }
+}
